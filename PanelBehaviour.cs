@@ -339,6 +339,19 @@ public sealed class PanelBehaviour : MonoBehaviour
             // Config is the source of truth, including a manual edit made after an F8 toggle.
             _visible = Plugin.ShowPanel.Value;
             ToggleState = visible;
+            // 1.19.73: the maturity flush of the remote health-pack ledger, on the frame, once - before `ObserveState`
+            // because that call snapshots the settlement rows on the results edge, so anything that matured by this
+            // frame has to be in the snapshot or the page would print `?` for a pack this machine has already counted.
+            // The second call this release once had here settled nothing: the same frame's `ObserveState` empties the
+            // ledger on the expedition edge (`SupplyTracker.Reset` clears `Remote`), so a window from the previous round
+            // is either already decided by this very call or destroyed by that reset - never left for a later frame -
+            // and re-flushing the emptied ledger cannot change a number. The call is a no-op unless a charge is still
+            // collecting candidates, and a window is decided at its close, never after a number has been written.
+            SupplyTracker.SettleRemotePacks();
+            // 1.19.74: the medical column's coverage, answered on the same frame and before the snapshot for the same
+            // reason: a row this machine counted no pack for is a `?` or a counted `0` depending on whether this
+            // machine saw every application of the run, and a row it did credit is never withdrawn by this call.
+            SupplyTracker.RefreshMedicalCoverage();
             CombatTracker.ObserveState(state);
             if (inLevel) CombatTracker.RefreshRoster();
         }

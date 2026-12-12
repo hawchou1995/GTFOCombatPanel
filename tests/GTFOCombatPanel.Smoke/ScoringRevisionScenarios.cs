@@ -208,11 +208,11 @@ internal static partial class Program
         var supplyCounters = new ImpactCounters();
         supplyCounters.RecordSupply(30, 100); supplyCounters.CreditSelfSupply(SupplyPackKind.Ammo);
         var supplyEntry = new ImpactEntry(new ImpactInput { Name = "Supplier", Counters = supplyCounters }, null, null, 40, 1, ImpactRating.Supply, (int)ImpactMetric.SupplyEfficiency);
-        // 1.19.34 re-point: the row is one cell of four fields, so the released `30.0% / 1 / 1` (efficiency / use / ammo)
-        // became `30.0% / 1 / 0 / 0` (efficiency / ammo packs / tool packs / medical packs). The use counted here was an ammo
-        // pack, which is why the total and the ammo field agree and the two non-ammo kinds are a counted zero.
-        Check(ImpactBoard.MetricFields(supplyEntry, ImpactMetric.SupplyEfficiency, KillTier.Minor, false, true)[0] == "30.0% / 1 / 0 / 0",
-            "the supply cell shows the utilization and this player's own pack use, split into the three kinds it prints");
+        Check(ImpactBoard.MetricFields(supplyEntry, ImpactMetric.SupplyEfficiency, KillTier.Minor, false, true)[0] == "30.0% / 1 / 0 / " + CombatStrings.Unknown,
+            "the supply cell shows utilization and known pack kinds without claiming an unobserved medical zero");
+        supplyCounters.CreditSelfSupply(SupplyPackKind.Medical);
+        Check(ImpactBoard.MetricFields(supplyEntry, ImpactMetric.SupplyEfficiency, KillTier.Minor, false, true)[0] == "30.0% / 1 / 0 / 1",
+            "a confirmed medkit receipt fills the last field without changing giver efficiency");
         var efficiencyOnly = new ImpactCounters();
         efficiencyOnly.RecordSupply(30, 100);
         var efficiencyEntry = new ImpactEntry(new ImpactInput { Name = "NoOwnUse", Counters = efficiencyOnly }, null, null, 40, 1, ImpactRating.Supply, (int)ImpactMetric.SupplyEfficiency);

@@ -55,6 +55,13 @@ public enum SyncFlags2 : uint
     // The Scout row's damage, which only the machine that dealt the blow can count.
     ScoutDamageObserved = 1u << 0,
     ScoutDamageEstimated = 1u << 1,
+    // 1.19.78: the scan count in this row is a *measurement* - the machine that wrote it read the holder's own scanner
+    // cooldown, so the figure is exact, a zero in it is a counted zero, and nothing this machine estimated may stand
+    // in its place. The bit is the only thing that may set `ImpactCounters.ScanUsesKnown` from a packet; a machine
+    // that never read that cooldown cannot set it, and the exchange strips the bit from every row a host relays for
+    // somebody else, so the second and third copies of one measurement can never claim to be measurements themselves.
+    // A row without the bit keeps the released meaning of `ScanUses`: a figure somebody reported, never a proof.
+    ScanUsesMeasured = 1u << 2,
 }
 // Everything a peer cannot work out on its own, as a struct a network serializer can copy field by
 // field. Every member is a primitive: no strings, no collections, no game types. Names travel as
@@ -195,6 +202,18 @@ public static class SyncProtocol
     public const ushort KindHello = 1;
     public const ushort KindSnapshot = 2;
     public const ushort KindSupplyKinds = 3;
+    // 1.19.77: the medical receipt that rides beside a row, in the same compatible envelope (see
+    // `SyncProtocol.MedicalReceipt`). A v8 peer reads the header, does not know the kind, answers `Unknown` and
+    // consumes it - exactly what a 1.19.34 build does with the pack kinds above - so no existing packet changes
+    // shape, meaning or version.
+    public const ushort KindMedicalReceipt = 4;
+    // 1.19.78: the host's estimate of how many scan rounds one player's confirmed Bio Tracker marks came in, sent
+    // beside the row a client is already handed (`SyncProtocol.ScanRoundEstimate`). A peer that knows kinds 1-4 and
+    // not this one reads the header, answers `Unknown` and consumes it, exactly as a v8 peer answers kind 3 and kind
+    // 4 - so no row, pack kind, receipt or greeting of this build changes shape or meaning. Kind 4 is not reused: a
+    // receipt counts medical packs this machine applied, while this message carries a grouping of marks only the host
+    // that received the confirmations can have formed.
+    public const ushort KindScanRoundEstimate = 5;
     // The snapshot is all primitives, so it goes on the wire as the bytes it already is. Its size is
     // asserted in the smoke suite, and every packet carries that size as a length, so a build that added
     // a member can never be read as though it had not.
@@ -299,6 +318,66 @@ public static class SyncProtocol
         return true;
     }
 
+    // ---------------------------------------------------------------- 1.19.77: the medical receipt, beside the row
+
+    // The packs one player applied to another, as the machine that applied them counted them (`MedicalReceipt`). It
+    // travels in its own packet of the same envelope for the same reason the pack kinds do: this build's rows are read
+    // at an exact length by every build that speaks v8, so a member appended to `SyncSnapshot` (or a version bump)
+    // would make every packet of this build unreadable to a v8 peer. A v8 peer consumes an unknown kind and ignores it
+    // (`SquadPackets.Parse`).
+    //
+    // The block is self-checking exactly like `SupplyKinds`: a receipt of nobody, of its own giver, or of zero packs is
+    // refused at both ends, because "no pack" is an absence and an absence is never sent as a measurement.
+    public static int MedicalReceiptSize => Marshal.SizeOf<MedicalReceipt>();
+
+    public static byte[] EncodeMedicalReceipt(in MedicalReceipt receipt)
+    {
+        var bytes = new byte[MedicalReceiptSize];
+        var copy = receipt;
+        MemoryMarshal.Write(bytes, ref copy);
+        return bytes;
+    }
+
+    // Exact length, and the block has to be usable before it is handed on: a body that decodes into a receipt this
+    // build would refuse is a build that disagrees with itself, not a measurement to print.
+    public static bool DecodeMedicalReceipt(byte[] buffer, int offset, int count, out MedicalReceipt receipt)
+    {
+        receipt = default;
+        if (buffer == null || count != MedicalReceiptSize || offset < 0 || buffer.Length - offset < MedicalReceiptSize) return false;
+        receipt = MemoryMarshal.Read<MedicalReceipt>(buffer.AsSpan(offset, MedicalReceiptSize));
+        return receipt.IsUsable;
+    }
+
+    // ---------------------------------------------------------------- 1.19.78: the host's scan-round estimate, beside the row
+
+    // How many scan rounds one player's confirmed Bio Tracker marks came in, as the host that received those
+    // confirmations grouped them (`ScanRoundEstimate`). It travels in its own packet of the same envelope for exactly
+    // the reason the two kinds above do: this build's rows are read at an exact length, so a member appended to
+    // `SyncSnapshot` - or a version bump - would make every packet of this build unreadable to a peer that speaks the
+    // row format. A peer that does not know kind 5 consumes the packet and ignores it.
+    //
+    // The block is self-checking like the receipt: a block that names nobody, a seed powered by no round, or a round
+    // count of zero is refused at both ends, because "no round" is an absence and an absence is never sent as a figure.
+    public static int ScanRoundEstimateSize => Marshal.SizeOf<ScanRoundEstimate>();
+
+    public static byte[] EncodeScanRoundEstimate(in ScanRoundEstimate estimate)
+    {
+        var bytes = new byte[ScanRoundEstimateSize];
+        var copy = estimate;
+        MemoryMarshal.Write(bytes, ref copy);
+        return bytes;
+    }
+
+    // Exact length, and the block has to be usable before it is handed on: a body that decodes into an estimate this
+    // build would refuse is a build that disagrees with itself, not a grouping to print.
+    public static bool DecodeScanRoundEstimate(byte[] buffer, int offset, int count, out ScanRoundEstimate estimate)
+    {
+        estimate = default;
+        if (buffer == null || count != ScanRoundEstimateSize || offset < 0 || buffer.Length - offset < ScanRoundEstimateSize) return false;
+        estimate = MemoryMarshal.Read<ScanRoundEstimate>(buffer.AsSpan(offset, ScanRoundEstimateSize));
+        return estimate.IsUsable;
+    }
+
     // ---------------------------------------------------------------- names
 
     public static void PackName(string name, uint[] words)
@@ -393,6 +472,10 @@ public static class SyncProtocol
         snap.ScanUses = Clamp(impact.ScanUses);
         snap.ScanFirstMarks = Clamp(impact.ScanFirstMarks);
         snap.ScanMarks = Clamp(impact.ScanMarks);
+        // 1.19.78: the row states whether its scan count is a measurement this machine may trust. Only the machine
+        // that read the holder's own cooldown sets it, and the exchange clears it on every row a host relays for
+        // somebody else, so a copy of a measurement never arrives claiming to be one.
+        snap.Set2(SyncFlags2.ScanUsesMeasured, impact.ScanUsesKnown);
         snap.Set(SyncFlags.ScanEstimated, impact.ScanEstimated);
         snap.Set(SyncFlags.LoneSurvivorPresent, true);
         // v7: the split of the kill counters above by the state the target was in before the killing blow,
@@ -514,16 +597,38 @@ public static class SyncProtocol
         impact.GlueShots = snap.GlueShots; impact.GlueHits = snap.GlueHits; impact.GluedEnemies = snap.GluedEnemies;
         impact.SupplyUses = snap.SupplyUses;
         impact.SupplyEfficiencySum = snap.SupplyEfficiencySum;
-        // 1.19.41: a row whose scanner cooldown this machine read holds an exact activation count, so a snapshot -
-        // which may carry an older peer's window count, or an echo of this machine's own broadcast - does not
-        // overwrite it. The marks still travel: they are per-confirmation evidence, not a native cooldown.
-        if (!impact.ScanUsesKnown)
+        // 1.19.41 + 1.19.78: a measured figure and the fact that it *is* measured travel as one statement, so they are
+        // taken as one. `ScanUsesMeasured` is set only by the machine that read the holder's own cooldown, and a row that
+        // carries it replaces whatever this row held - a counted zero included, and a figure smaller than the one already
+        // there - because a measurement is exact and a reported count is not. A row without the bit never overwrites a
+        // count this machine measured itself, so an older peer's window count, or an echo of this machine's own broadcast,
+        // still cannot displace it. The marks travel either way: they are per-confirmation evidence, not a cooldown.
+        bool measuredScan = snap.Has2(SyncFlags2.ScanUsesMeasured);
+        // One side measured this count and this row has not: the boundary this release introduces, and the only place the
+        // mark figures need anything beyond the released write below.
+        bool measuredBoundary = measuredScan != impact.ScanUsesKnown;
+        if (measuredScan || !impact.ScanUsesKnown)
         {
             impact.ScanUses = snap.ScanUses;
             impact.ScanEstimated = snap.Has(SyncFlags.ScanEstimated);
         }
-        impact.ScanFirstMarks = snap.ScanFirstMarks;
-        impact.ScanMarks = snap.ScanMarks;
+        // A snapshot is the whole truth about the source it came from, and the first and cumulative marks are evidence of
+        // their own: the machine that measured this count very often counted no marks at all, so at the measured boundary
+        // the observed figures are kept rather than erased by the side that had nothing to say about them - in whichever
+        // order the two descriptions arrive. Every other pair keeps writing the whole triple, as it always did.
+        if (measuredBoundary)
+        {
+            impact.ScanFirstMarks = Peak(impact.ScanFirstMarks, snap.ScanFirstMarks);
+            impact.ScanMarks = Peak(impact.ScanMarks, snap.ScanMarks);
+        }
+        else
+        {
+            impact.ScanFirstMarks = snap.ScanFirstMarks;
+            impact.ScanMarks = snap.ScanMarks;
+        }
+        // The bit follows the figure that survived, never the other way round: it is set here only from a packet, and only
+        // from the packet whose count this block just took.
+        if (measuredScan) impact.ScanUsesKnown = true;
         // v7 fields, restored exactly like the counters above: a snapshot is the whole truth about that
         // player, so these are written, never added. "Could not tell" is restored as its own figure rather
         // than being folded into either the awake counters or the sleeping ones.
@@ -732,13 +837,40 @@ public static class SyncProtocol
             result.SelfSupplyUses = existing.SelfSupplyUses;
             result.SelfAmmoUses = existing.SelfAmmoUses;
         }
-        if (!(incoming.ScanUses != 0 && (existing.ScanUses == 0 && existing.ScanFirstMarks == 0 && existing.ScanMarks == 0 || !incomingIsHost)))
+        // 1.19.78: the scan *count* and its provenance are one statement, and a measurement outranks a reported count
+        // outright - only the machine that read the holder's own cooldown can tell a counted zero from "nothing seen", and
+        // only a measurement is exact. Two descriptions of the same kind keep the released rule: the player's own machine
+        // over the host's, and an absent triple never displacing a held one. The marker follows the winner, so no row can
+        // print a reported figure under a claim that it was read off the cooldown, and a measured zero is never read as an
+        // absence.
+        bool existingMeasured = existing.Has2(SyncFlags2.ScanUsesMeasured);
+        bool incomingMeasured = incoming.Has2(SyncFlags2.ScanUsesMeasured);
+        // One side measured the count and the other only reported it. That is the boundary this release introduces, and it
+        // is the only place the mark figures need anything beyond the released branch below.
+        bool provenanceDiffers = existingMeasured != incomingMeasured;
+        bool takeIncomingScans = provenanceDiffers
+            ? incomingMeasured
+            : incoming.ScanUses != 0
+                && ((existing.ScanUses == 0 && existing.ScanFirstMarks == 0 && existing.ScanMarks == 0) || !incomingIsHost);
+        if (!takeIncomingScans)
         {
             result.ScanUses = existing.ScanUses;
             result.ScanFirstMarks = existing.ScanFirstMarks;
             result.ScanMarks = existing.ScanMarks;
             result.Set(SyncFlags.ScanEstimated, existing.Has(SyncFlags.ScanEstimated));
         }
+        if (provenanceDiffers)
+        {
+            // The first and cumulative marks are evidence of their own, counted where the confirmations arrive. The machine
+            // that measured the count is very often the one that counted no marks at all - its own scanner has no native
+            // confirmations to watch - so carrying the marks along with the count's provenance would erase 221/349 in
+            // favour of an owner's 0/0, and in the other order it would drop the owner's marks for the same reason. The
+            // observed figures therefore stand by their own magnitude at this boundary, in either arrival order;
+            // `ScanEstimated` was already decided above and still describes the count, never the marks.
+            result.ScanFirstMarks = (uint)Peak(existing.ScanFirstMarks, incoming.ScanFirstMarks);
+            result.ScanMarks = (uint)Peak(existing.ScanMarks, incoming.ScanMarks);
+        }
+        result.Set2(SyncFlags2.ScanUsesMeasured, takeIncomingScans ? incomingMeasured : existingMeasured);
         // The squad total is something only a host can add up, so whichever side carries it carries it. The
         // "partial" bit travels with the figure it qualifies and never on its own: a total that covers only
         // the rows its sender could measure is marked, whichever of the two descriptions it came from.
@@ -871,6 +1003,12 @@ public static class SyncProtocol
 
     // A counted figure: a count from one side is a count somebody made, and a zero never erases one.
     private static uint CombineCount(uint existing, uint incoming) => incoming == 0 ? existing : incoming;
+
+    // The larger of two observed figures. Used only where the two descriptions of a row come from sources that measure
+    // *different* things and one of them legitimately has nothing to contribute (the scan marks at the measured-count
+    // boundary): there the fusion is "keep what was observed", never "the newer side wins", because the side that wins the
+    // count is often the side that counted no marks at all.
+    private static long Peak(long existing, long incoming) => incoming > existing ? incoming : existing;
 
     // A measured amount that carries no provenance bits of its own: a figure either was reported or it was
     // not, and the two descriptions of a row can each hold one. A zero never erases a figure somebody did

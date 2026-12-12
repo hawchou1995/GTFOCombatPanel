@@ -481,17 +481,25 @@ internal static class Release11964Scenarios
 
     private static void KnownUsesIsThisMachinesOwnLedger(Action<bool, string> check)
     {
-        // `ScanUsesKnown` is not on the wire: the squad snapshot carries the two counts, the activation figure and the
-        // estimate flag, and nothing sets a receiving row`s known flag. Only two places in the mod set it, and both
-        // are this machine`s own scanner ledger - the holder`s readable cooldown and a bot`s readable scan start - so
-        // a known count is never a remote number with no marks behind it. These two assertions are the contract the
-        // board relies on; the behavioural checks below are what it prints.
+        // `ScanUsesKnown` travels, but only as a statement about provenance: 1.19.78 put it on the wire as
+        // `SyncFlags2.ScanUsesMeasured`, set by the machine that read the holder`s cooldown and cleared by the exchange on
+        // every row a host relays for somebody else. The count alone still sets nothing, and the flag still never arrives
+        // from a figure - so a known count remains either this machine`s own scanner ledger or a row the holder wrote
+        // about itself, and never a remote number with no marks behind it.
         string sync = Source("SyncProtocol.cs");
         string session = Source("ScanSession.cs");
-        check(sync.Length > 0 && !sync.Contains("ScanUsesKnown = true"),
-            "the snapshot path never hands a row a known-count flag");
+        string merge = Source("CombatMerge.cs");
+        check(sync.Length > 0 && !sync.Contains("ScanUsesKnown = snap.")
+              && Occurrences(sync, "impact.ScanUsesKnown = true;") == 1
+              && sync.Contains("bool measuredScan = snap.Has2(SyncFlags2.ScanUsesMeasured);")
+              && sync.Contains("if (measuredScan) impact.ScanUsesKnown = true;"),
+            "the snapshot path hands a row the known-count flag only behind the measurement bit, never from the count alone");
+        check(merge.Contains("bool measuredScan = !own && snap.Has2(SyncFlags2.ScanUsesMeasured);")
+              && merge.Contains("if (measuredScan) impact.ScanUsesKnown = true;"),
+            "and the display merge applies the same bit-only rule, never the figure it carries");
         check(Occurrences(session, "counters.ScanUsesKnown = true;") == 2,
             "exactly two producers set it, both in this machine's own scanner session");
+
 
         var knownZero = new ImpactInput { Name = "Holder", ToolName = "Bio Tracker" };
         knownZero.Counters.ScanUsesKnown = true;

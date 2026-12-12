@@ -57,6 +57,12 @@ internal static class SquadNet
     // 1.19.34: the pack kinds a peer sends for its own row. A v8 peer never fires this, and this build never needs it to
     // keep reading that peer's row - it only fills in the split that row's snapshot could not carry.
     internal static Action<ulong, uint, SyncProtocol.SupplyKinds> OnSupplyKinds;
+    // 1.19.77: the medical receipt a peer sends about this machine's own seat. A peer that does not know the kind never
+    // fires it, and every packet this build already reads is unaffected.
+    internal static Action<ulong, uint, MedicalReceipt> OnMedicalReceipt;
+    // 1.19.78: the host's grouping of a player's scan rounds, which no other machine can form. A peer that does not know
+    // the kind never fires it, and no packet this build already reads is affected.
+    internal static Action<ulong, uint, ScanRoundEstimate> OnScanRoundEstimate;
 
     // Whether this machine may put one of its own packets on the wire for a peer, and which packet it is: the
     // transport asks with the kind it is about to hand over, because the bounded probe this build shares with its
@@ -74,6 +80,10 @@ internal static class SquadNet
         public SyncSnapshot Snapshot;
         // 1.19.34: set for `SupplyKinds` only; the snapshot is default on those.
         public SyncProtocol.SupplyKinds Kinds;
+        // 1.19.77: set for `MedicalReceipt` only.
+        public MedicalReceipt Receipt;
+        // 1.19.78: set for `ScanRoundEstimate` only.
+        public ScanRoundEstimate ScanEstimate;
         public bool ViaApi;
     }
     private static readonly ConcurrentQueue<Queued> Queue = new ConcurrentQueue<Queued>();
@@ -339,6 +349,23 @@ internal static class SquadNet
         Send(SquadPacketKind.SupplyKinds, SquadPackets.SupplyKinds(kinds, generation, SyncProtocol.Version), target);
     }
 
+    // 1.19.77: one packet beside the row: what this machine applied to that peer's own seat. The peer's rows, pack
+    // kinds and every other packet of this build are untouched.
+    internal static void SendMedicalReceipt(SNet_Player target, in MedicalReceipt receipt, uint generation)
+    {
+        if (target == null) return;
+        Send(SquadPacketKind.MedicalReceipt, SquadPackets.MedicalReceiptPacket(receipt, generation, SyncProtocol.Version), target);
+    }
+
+    // 1.19.78: the host's grouping of one player's confirmed marks, beside the row that player's cell is drawn from. The
+    // row, its pack kinds and the medical receipt are untouched; a peer that does not know kind 5 consumes this packet and
+    // draws exactly what it drew before.
+    internal static void SendScanRoundEstimate(SNet_Player target, in ScanRoundEstimate estimate, uint generation)
+    {
+        if (target == null) return;
+        Send(SquadPacketKind.ScanRoundEstimate, SquadPackets.ScanRoundEstimatePacket(estimate, generation, SyncProtocol.Version), target);
+    }
+
     // The packet's own kind travels with it, because the gate below answers per kind: the bounded probe pays for a
     // greeting and for nothing else, and the transport is the last place that can be enforced when the caller is
     // not the exchange's own queue.
@@ -497,8 +524,10 @@ internal static class SquadNet
         // build can read: remembering it as "this peer is on the API" is how one unusable packet switched the
         // working route off for the whole run.
         // 1.19.34: a kinds packet is a readable packet of this build too, so it proves the route exactly as a row does.
+        // 1.19.77: and so does a medical receipt.
         if (sender != 0UL && (packet.Kind == SquadPacketKind.Hello || packet.Kind == SquadPacketKind.Snapshot
-            || packet.Kind == SquadPacketKind.SupplyKinds))
+            || packet.Kind == SquadPacketKind.SupplyKinds || packet.Kind == SquadPacketKind.MedicalReceipt
+            || packet.Kind == SquadPacketKind.ScanRoundEstimate))
             Route[sender] = new RouteEntry(viaApi, Seconds);
         // Bounded, and bounded by dropping the oldest: the counter is raised once and lowered once per drop,
         // so a stalled main thread cannot grow the queue without limit and the queue cannot be emptied by the
@@ -518,7 +547,8 @@ internal static class SquadNet
             // Transport identity is not the body identity: a host relays rows owned by other players,
             // and snapshot packets intentionally carry no sender field (Parse leaves it zero).
             Kind = packet.Kind, Sender = sender, HelloOwner = packet.Sender, Generation = packet.Generation,
-            Version = packet.Version, Snapshot = packet.Snapshot, Kinds = packet.Kinds, ViaApi = viaApi
+            Version = packet.Version, Snapshot = packet.Snapshot, Kinds = packet.Kinds, Receipt = packet.Receipt,
+            ScanEstimate = packet.ScanEstimate, ViaApi = viaApi
         });
     }
 
@@ -544,6 +574,16 @@ internal static class SquadNet
                     // kinds unknown, which is what this build prints for it.
                     case SquadPacketKind.SupplyKinds:
                         OnSupplyKinds?.Invoke(queued.Sender, queued.Generation, queued.Kinds);
+                        break;
+                    // 1.19.77: the medical receipt a peer sent about this machine's own seat. A machine that does not
+                    // know the kind never fires it, and no row, pack kind or other packet is affected by it.
+                    case SquadPacketKind.MedicalReceipt:
+                        OnMedicalReceipt?.Invoke(queued.Sender, queued.Generation, queued.Receipt);
+                        break;
+                    // 1.19.78: the host's grouping of a player's scan rounds. A peer that does not know the kind never fires
+                    // it; a client that was told nothing keeps printing the dash it printed before.
+                    case SquadPacketKind.ScanRoundEstimate:
+                        OnScanRoundEstimate?.Invoke(queued.Sender, queued.Generation, queued.ScanEstimate);
                         break;
                     case SquadPacketKind.VersionMismatch:
                         OnProtocolMismatch?.Invoke(queued.Sender, queued.Version);

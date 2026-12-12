@@ -74,7 +74,11 @@ try {
     Write-Host 'Running production config file watcher tests...'
     & $DotnetExe run --project (Join-Path $projectRoot 'tests\GTFOCombatPanel.ConfigWatcher\GTFOCombatPanel.ConfigWatcher.csproj') --configuration Release --verbosity minimal "-p:GTFO_DIR=$GTFO_DIR"
     if ($LASTEXITCODE -ne 0) { throw "Config watcher tests failed with exit code $LASTEXITCODE" }
-    Write-Host 'Running supply giver attribution tests...'
+    # The supply suite reads the DLL this run just built (`PANEL_DLL`): `DisinfectionWiringScenarios` whitelists every
+    # call in the give's open/close, the two installed slots and the healer's guard, which is the positive constraint the
+    # source-shape gates below cannot make.
+    Write-Host "Running supply giver attribution tests against $pluginDll..."
+    $env:PANEL_DLL = $pluginDll
     & $DotnetExe run --project (Join-Path $projectRoot 'tests\GTFOCombatPanel.Supply\GTFOCombatPanel.Supply.csproj') --configuration Release --verbosity minimal
     if ($LASTEXITCODE -ne 0) { throw "Supply attribution tests failed with exit code $LASTEXITCODE" }
     Write-Host 'Running native scan request/confirmation pipeline replay...'
@@ -306,6 +310,147 @@ try {
         throw 'The client''s own damage estimate must be spent from one balance per enemy instance (`EnemyHealthBudget`), an attributable reading must be able to take back only the estimates it cannot support - on the player''s total, the weapon row and the Scout row alike, never a confirmed credit, and never on an unattributed reading - both estimate entry points must route through it behind the host refusal at its one place, the two client-side entrances must consume a pending spawn before touching anything keyed by a pointer, and the balance must be cleared with the expedition and on an enemy''s own spawn edge.'
     }
     Write-Host 'LOCAL_DAMAGE_BALANCE_WIRING: PASS (static source check; the rules themselves are asserted by the smoke suite)'
+    # 1.19.74: a *counted* zero is no longer printed as `?`. The recorded Survival run of 2026-12-03 16:58 (host, three
+    # bots, no client) settled at `88.9% / 1 / 0 / ?` and `25.0% / 2 / 0 / ?` although that machine had opened every pack
+    # of the run in its own bracket and counted those rows none: `SelfMedicalKnown` was only set by the credit itself.
+    # The answer is the run's coverage now, and it is asked on the frame. The review of that candidate found the answer
+    # could still be claimed where it was not known, so these lines also assert the fixes: the run is anchored on the
+    # level's own `Generating` edge (never on the first in-level frame of a machine that walked in), the roster is a
+    # three-valued fact merged monotonically (never "no remote seat was seen once"), an application whose native call
+    # threw and a give the hook could not read are counted instead of dropped, and the refusal is one line per change of
+    # answer plus one line when the run settles. The rule itself and its refusals are asserted by the supply suite.
+    $panelSource = Get-Content (Join-Path $projectRoot 'PanelBehaviour.cs') -Raw
+    $panelCode = (($panelSource -split "`n") | ForEach-Object { ($_ -split '//')[0] }) -join "`n"
+    $coverageCode = (((Get-Content (Join-Path $projectRoot 'MedicalCoverage.cs') -Raw) -split "`n") | ForEach-Object { ($_ -split '//')[0] }) -join "`n"
+    $supplyCode = (((Get-Content (Join-Path $projectRoot 'SupplyTracker.cs') -Raw) -split "`n") | ForEach-Object { ($_ -split '//')[0] }) -join "`n"
+    $packCode = (((Get-Content (Join-Path $projectRoot 'PackApplication.cs') -Raw) -split "`n") | ForEach-Object { ($_ -split '//')[0] }) -join "`n"
+    $refreshAt = $panelCode.IndexOf('SupplyTracker.RefreshMedicalCoverage();', [StringComparison]::Ordinal)
+    $snapshotAt = $panelCode.IndexOf('CombatTracker.ObserveState(state);', [StringComparison]::Ordinal)
+    $refreshesOnce = $refreshAt -ge 0 -and $refreshAt -eq $panelCode.LastIndexOf('SupplyTracker.RefreshMedicalCoverage();', [StringComparison]::Ordinal)
+    $refreshBeforeSnapshot = $refreshAt -ge 0 -and $snapshotAt -gt $refreshAt
+    $ruleNeedsTheRun = $coverageCode.Contains('facts.Authority && facts.WholeRun && facts.Roster == MedicalRosterEvidence.AllSeatsAccounted') -and `
+        $coverageCode.Contains('&& facts.HumanApplication && facts.BotApplication && facts.HealthGive') -and `
+        $coverageCode.Contains('&& facts.UnownedApplications == 0 && facts.InterruptedApplications == 0') -and `
+        $coverageCode.Contains('&& facts.ReassignedGives == 0 && facts.UnobservedGives == 0') -and `
+        $coverageCode.Contains('&& facts.SkippedReceivers == 0;')
+    $unclaimedIsDiagnostic = -not $coverageCode.Contains('facts.UnclaimedGives == 0')
+    $noBotShortcut = -not $coverageCode.Contains('IsBot') -and -not $supplyCode.Contains('IsBot) return true')
+    $factsAreObserved = $supplyCode.Contains('Packs.UnownedBrackets,') -and `
+        $supplyCode.Contains('Packs.InterruptedBrackets,') -and `
+        $supplyCode.Contains('Packs.MismatchedGives,') -and `
+        $supplyCode.Contains('Packs.UnobservedGives,') -and `
+        $supplyCode.Contains('Credit.Skipped,') -and `
+        $supplyCode.Contains('Packs.UnbracketedGives);') -and `
+        $supplyCode.Contains('PackApplicationPatches.HumanApplyInstalled,') -and `
+        $supplyCode.Contains('PackApplicationPatches.BotApplyInstalled,') -and `
+        $supplyCode.Contains('PackApplicationPatches.HealthGiveInstalled,')
+    $refreshAsksTheRule = $supplyCode.Contains('bool covered = MedicalCoverage.Complete(facts);') -and `
+        $supplyCode.Contains('player?.Impact?.SetMedicalCoverage(covered);')
+    $runIsAnchored = $supplyCode.Contains('internal static void BeginMedicalRun(bool isMaster, bool fromGenerating) => Anchor.Begin(isMaster, fromGenerating);') -and `
+        $trackerCode.Contains('SupplyTracker.BeginMedicalRun(SNet.IsMaster, state == eGameStateName.Generating);') -and `
+        $coverageCode.Contains('public void Begin(bool isMaster, bool fromGenerating)')
+    $rosterIsThreeValued = $coverageCode.Contains('public void NoteRosterRead(int namedSeats, bool remoteSeat, bool unknownSeat)') -and `
+        $supplyCode.Contains('Anchor.NoteRosterRead(named, remote, unknown);') -and `
+        $supplyCode.Contains('if (owner.Lookup == 0UL) { unknown = true; continue; }') -and `
+        $supplyCode.Contains('Anchor.NoteRosterGap();')
+    $lostApplicationAndGiveAreCounted = $packCode.Contains('if (error != null) { tally.InterruptedBrackets++; result.Outcome = PackApplyOutcome.Invalid; return result; }') -and `
+        $packCode.Contains('public void NoteUnobservedGive() { _unobservedGives++; }') -and `
+        $supplyCode.Contains('Packs.NoteUnobservedGive();')
+    $runSettlesOnce = $supplyCode.Contains('if (Anchor.Frozen) return Anchor.Settled;') -and `
+        $supplyCode.Contains('if (!Anchor.Frozen && IsSettlementState()) Anchor.Freeze(facts);')
+    $diagnosticIsOneLinePerAnswer = $supplyCode.Contains('if (!_coverageLoggedAny || covered != _coverageLoggedCovered') -and `
+        $supplyCode.Contains('Note("medical-coverage-refused-" + reason,') -and `
+        $supplyCode.Contains('if (Anchor.Frozen && !_coverageFinalLogged)') -and `
+        $supplyCode.Contains('Note("medical-coverage-final",')
+    $latchesPerRun = $supplyCode.Contains('Anchor.Clear();') -and $supplyCode.Contains('ResetCoverage(); }')
+    $answerIsWithdrawable = $impactCode.Contains('public void SetMedicalCoverage(bool covered) { SelfMedicalKnown = SelfMedicalCredited || covered; }')
+    if (-not $refreshesOnce -or -not $refreshBeforeSnapshot -or -not $ruleNeedsTheRun -or -not $unclaimedIsDiagnostic -or `
+        -not $noBotShortcut -or -not $factsAreObserved -or -not $refreshAsksTheRule -or -not $runIsAnchored -or `
+        -not $rosterIsThreeValued -or -not $lostApplicationAndGiveAreCounted -or -not $runSettlesOnce -or `
+        -not $diagnosticIsOneLinePerAnswer -or -not $latchesPerRun -or -not $answerIsWithdrawable) {
+        throw 'The medical figure may only be printed as a counted zero when the run really is covered: the frame must refresh it once, before the settlement snapshot, from the lost-fact counters the ledgers observed and the three entry points; the run must be anchored on its own `Generating` edge, never on the first in-level frame of a machine that walked in; the roster must be a three-valued fact merged monotonically, not "no remote seat was seen once"; an application whose native call threw and a give the hook could not read must be counted rather than dropped; the settled run must keep the facts it settled with; and the refusal must be one line per change of answer, keyed on the reason, plus one line when the run settles - with no bot shortcut anywhere.'
+    }
+    Write-Host 'MEDICAL_COVERAGE_ZERO: PASS (static source check; the rule, its refusals and the cell are asserted by the supply suite)'
+    # 1.19.76: a supply use is measured in the unit its own plan is written in - and a disinfection pack is not a
+    # supply use at all, so it enters no supply efficiency. The recorded 1.19.74 Survival run (2026-12-03 17:45:54)
+    # printed `effective=5, intended=20, mean=25.0%` beside `intendedRel=0.2` for a squad whose player data says
+    # `"health": 25.0`, because the heal packet's *relative* share (`SNetwork.SFloat16`) was decoded against the
+    # native 100-unit slot cap instead of the receiver's own maximum; 1.19.75 fixed that and then still wrote a
+    # sample for every `GiveDisinfection` into the same average, which 1.19.76 deletes.
+    #
+    # `SUPPLY_PLAN_UNITS` keeps the runtime half of the units fix:
+    #   * the heal is decoded with `pkt.health.Get(receiver.HealthMax)`, the same call the native `ReceiveAddHealth`
+    #     makes before it clamps with `min(health + delta, HealthMax)`, and only on the host - whose write it is -
+    #     may a sample be taken from it (a client's before/after pair is 0 because nothing happened there).
+    # The arithmetic itself, the refusals and their red/green are asserted by the supply suite.
+    $supplyHooks = (((Get-Content (Join-Path $projectRoot 'SupplyPatches.cs') -Raw) -split "`n") | ForEach-Object { ($_ -split '//')[0] }) -join "`n"
+    $packHooks = (((Get-Content (Join-Path $projectRoot 'PackApplicationPatches.cs') -Raw) -split "`n") | ForEach-Object { ($_ -split '//')[0] }) -join "`n"
+    $efficiencyCode = (((Get-Content (Join-Path $projectRoot 'SupplyEfficiency.cs') -Raw) -split "`n") | ForEach-Object { ($_ -split '//')[0] }) -join "`n"
+    $planUnits = $supplyCode.Contains('double intended = SupplyEfficiency.HealPlan(data.health.Get(receiver.HealthMax));') -and `
+        -not $supplyCode.Contains('data.health.Get(1f)') -and `
+        -not $supplyCode.Contains('data.health.Get(100f)') -and `
+        $supplyCode.Contains('if (!SupplyEfficiency.HealMeasurable(SNet.IsMaster, intended, before))') -and `
+        $supplyCode.Contains('"health-not-authoritative"')
+    if (-not $planUnits) {
+        throw 'A supply use must be measured in the unit its plan is written in: the heal must be decoded with the receiver''s own HealthMax and only on the host whose write it is - never the native 100-unit cap, and never a fabricated 0 on a machine that changed nothing.'
+    }
+    Write-Host 'SUPPLY_PLAN_UNITS: PASS (static source check; the arithmetic, its red/green and the ledgers are asserted by the supply suite)'
+    # 1.19.76: a disinfection pack enters no supply efficiency average. `PlayerAgent.GiveDisinfection` (RVA 0x1304950)
+    # builds `pInfection { amount = -amountRel, mode = Add, effect = DisinfectionPack }` and applies it with
+    # `Dam_PlayerDamageBase.ModifyInfection(data, true, true)` (RVA 0x1616490) in the same call; its body contains no
+    # `AddHealth` and no health packet, so the give hands out no ammo, no tool and no health. 1.19.75 measured it
+    # anyway (the give's `amountRel` as the plan, the receiver's `Damage.Infection` drop as the delivery,
+    # `Record(scope.Giver, use, "disinfection")`), which put a ratio of an infection removal into the same per-use
+    # average as the packs that really carry supply, on the giver's row even for a self-use, with a 0% for a give
+    # that removed nothing.
+    #
+    # This gate is STATIC SOURCE SHAPE, like the one above it: it keeps the deleted sample from being written back in
+    # the files this run reads. The POSITIVE constraint - what the built methods really call - is
+    # `tests\GTFOCombatPanel.Supply\DisinfectionWiringScenarios.cs`, which reads the DLL this run just built
+    # (`PANEL_DLL`) with Mono.Cecil and whitelists every call in the give's open/close, the two installed slots and the
+    # healer's guard. The rule-level cases (one published scope per give, the shipped per-call average, the pack
+    # ledger, the heal after the give) are driven as behaviour in the same supply suite and labelled as rule replay.
+    $noDisinfectionSample = -not $supplyCode.Contains('DisinfectionApplication') -and `
+        -not $supplyCode.Contains('Record(scope.Giver, use, "disinfection")') -and `
+        -not $supplyCode.Contains('use.AddChange(0.0') -and `
+        -not $supplyCode.Contains('.Infection') -and `
+        -not $supplyCode.Contains('DisinfectionPlan') -and `
+        -not $supplyCode.Contains('SupplyEfficiency.Removed')
+    $ruleHasNoDisinfectionSample = (-not $efficiencyCode.Contains('DisinfectionPlan')) -and `
+        (-not $efficiencyCode.Contains('DisinfectionApplication')) -and `
+        (-not $efficiencyCode.Contains('public static double Removed(double before, double after)')) -and `
+        $efficiencyCode.Contains('public static double HealPlan(double decodedDelta)') -and `
+        $efficiencyCode.Contains('public static bool HealMeasurable(bool authoritative, double plan, double before)')
+    $guardIsKept = $supplyCode.Contains('if (IsDisinfectionGive(receiverOwner)) return new HealthChange { Disinfection = true };') -and `
+        $supplyCode.Contains('if (change.Disinfection)') -and `
+        $supplyCode.Contains('Packs.NoteExcludedGive(receiverOwner.Lookup, amountRel);') -and `
+        $supplyCode.Contains('return bracket != null && bracket.Inside(receiver.Lookup);')
+    $scopeIsKept = $supplyCode.Contains('internal static DisinfectionScope BeginDisinfection(PlayerAgent receiver)') -and `
+        $supplyCode.Contains('internal static void EndDisinfection(DisinfectionScope scope)') -and `
+        $supplyCode.Contains('if (bracket != null) bracket.Release(scope.Slot);') -and `
+        $packHooks.Contains('nameof(PlayerAgent.GiveDisinfection)') -and `
+        $packHooks.Contains('__state = SupplyTracker.BeginDisinfection(__instance);') -and `
+        $packHooks.Contains('SupplyTracker.EndDisinfection(__state);') -and `
+        -not $supplyHooks.Contains('nameof(PlayerAgent.GiveDisinfection)') -and `
+        -not $supplyHooks.Contains('nameof(Dam_PlayerDamageBase.ReceiveModifyInfection)')
+    # A disinfection give that did not finish may not leave a scope standing on this thread either: the receiver is
+    # read (and can throw) BEFORE the frame is published, and the finalizer pops exactly this give's own frame.
+    $bracketCode = (((Get-Content (Join-Path $projectRoot 'DisinfectionBracket.cs') -Raw) -split "`n") | ForEach-Object { ($_ -split '//')[0] }) -join "`n"
+    $readAt = $supplyCode.IndexOf('scope.Receiver = receiver.Owner;', [StringComparison]::Ordinal)
+    $enterAt = $supplyCode.IndexOf('scope.Slot = Brackets.Enter(', [StringComparison]::Ordinal)
+    $readBeforePublish = $readAt -ge 0 -and $enterAt -gt $readAt
+    $noEarlyPublish = -not $supplyCode.Contains('_disinfection = scope;') -and -not $supplyCode.Contains('DisinfectionScope Previous')
+    $beginIsTakenBack = $supplyCode.Contains('Brackets.Release(scope != null ? scope.Slot : null);')
+    $bracketPublishesAfterTheRead = $bracketCode.Contains('if (read != null) read();') -and `
+        $bracketCode.IndexOf('Publish(frame);', [StringComparison]::Ordinal) -gt $bracketCode.IndexOf('if (read != null) read();', [StringComparison]::Ordinal) -and `
+        $bracketCode.Contains('Release(frame);') -and $bracketCode.Contains('throw;')
+    $bracketPopsOnlyTheTop = $bracketCode.Contains('if (!ReferenceEquals(_top, frame)) return false;')
+    if (-not $noDisinfectionSample -or -not $ruleHasNoDisinfectionSample -or -not $guardIsKept -or -not $scopeIsKept -or `
+        -not $readBeforePublish -or -not $noEarlyPublish -or -not $beginIsTakenBack -or `
+        -not $bracketPublishesAfterTheRead -or -not $bracketPopsOnlyTheTop) {
+        throw 'A disinfection pack is not a supply use and must enter no supply efficiency: no plan/delivery rule, no infection read, no `Record(scope.Giver, use, "disinfection")`, no zero-before/removed-after change and no `disinfection` supply kind anywhere in the tracker or the rule file - while the give''s own scope stays (published only after the receiver it answers for was read, popped exactly by its finalizer, with the nesting and a begin that threw both leaving nothing standing), the guard stays on both halves of the heal, a heal inside a give is still only an excluded ledger number, and the named-slot installer remains its only binding.'
+    }
+    Write-Host 'SUPPLY_DISINFECTION_OUT_OF_EFFICIENCY: PASS (static source check; the behaviour - no sample for a give alone, the packs'' count and mean unchanged beside it, no pack claimed from it, the next heal measured again - is asserted by the supply suite)'
     Write-Host 'VERIFY: PASS'
 }
 finally {

@@ -19,9 +19,15 @@ namespace HawChow.GTFOCombatPanel;
 // Every signature below was read out of the installed profile's own interop
 // (`BepInEx/interop/Modules-ASM.dll`): ApplyPack is an instance method
 // with no parameters, ApplyPackBot is *static* with three, and GiveHealth/GiveDisinfection are instance methods
-// with `(giverAgent, amountRel)`. They are bound statically - no `TypeByName`, no field/parameter reflection - and
-// installed explicitly so a missing target is one diagnostic line instead of a failed plugin load. Nothing is
-// written to the game: every prefix only reads arguments it is already inside.
+// with `(giverAgent, amountRel)` (`__instance` is the player the call lands on - the receiver of the health or of the
+// disinfection). They are bound statically - no `TypeByName`, no field/parameter reflection - and installed
+// explicitly so a missing target is one diagnostic line instead of a failed plugin load.
+//
+// 1.19.76: the disinfection give is bracketed here, and only bracketed. It is not a supply use: the native call
+// applies its infection write itself (`Dam_PlayerDamageBase.ModifyInfection`, same call), it carries no heal, and
+// 1.19.75's efficiency sample for it is deleted. The prefix opens the scope the medical guard reads (a heal that
+// ever arrives inside the give is never claimed as this application's health pack) and the finalizer closes it.
+// Nothing is measured around the call and nothing is written to the game.
 internal static class PackApplicationPatches
 {
     internal static bool HumanApplyInstalled { get; private set; }
@@ -47,7 +53,7 @@ internal static class PackApplicationPatches
         HealthGiveInstalled = Patch(harmony, AccessTools.Method(typeof(PlayerAgent), nameof(PlayerAgent.GiveHealth)),
             nameof(HealthGivePrefix), null, "PlayerAgent.GiveHealth", problems);
         DisinfectionInstalled = Patch(harmony, AccessTools.Method(typeof(PlayerAgent), nameof(PlayerAgent.GiveDisinfection)),
-            nameof(DisinfectionPrefix), null, "PlayerAgent.GiveDisinfection", problems);
+            nameof(DisinfectionPrefix), nameof(DisinfectionFinalizer), "PlayerAgent.GiveDisinfection", problems);
 
         Problem = problems.Count == 0 ? "all four native entry points resolved" : string.Join("; ", problems);
         Plugin.Logger?.LogInfo("[DIAG] pack application contract: resolved=" + Resolved + "/4; humanApply=" + HumanApplyInstalled
@@ -112,11 +118,27 @@ internal static class PackApplicationPatches
         catch (Exception error) { SupplyTracker.NoteDiagnostic("pack-give-prefix", error); }
     }
 
-    // Disinfection shares the medical slot and its denominator and is not a health pack: it is recorded as an
-    // excluded give, so the exclusion is a number in the ledger rather than a comment beside the patch.
-    private static void DisinfectionPrefix(PlayerAgent __instance, float amountRel)
+    // Disinfection shares the medical slot and is not a health pack and not a supply use: it is recorded as an
+    // excluded give, so the exclusion is a number in the ledger rather than a comment beside the patch. The same
+    // prefix publishes the give's scope, which is the one thing the medical figure reads from it (a heal arriving
+    // inside the give is not this application's health pack), and the finalizer closes that scope. Both are named
+    // slots of this installer, so an interop drift is one diagnostic line on the pack application contract - never a
+    // `PatchAll` failure and never a silent zero. Nothing is measured around this call (1.19.76).
+    private static void DisinfectionPrefix(PlayerAgent __instance, PlayerAgent giverAgent, float amountRel, ref SupplyTracker.DisinfectionScope __state)
     {
+        __state = null;
         try { SupplyTracker.NoteExcludedGive(__instance, amountRel); }
         catch (Exception error) { SupplyTracker.NoteDiagnostic("pack-excluded-prefix", error); }
+        try { __state = SupplyTracker.BeginDisinfection(__instance); }
+        catch (Exception error) { SupplyTracker.NoteDiagnostic("disinfection-prefix", error); }
+    }
+
+    // A finalizer, not a postfix: the give's scope has to be popped even when the native call throws. Nothing is
+    // credited, measured or left pending either way.
+    private static Exception DisinfectionFinalizer(SupplyTracker.DisinfectionScope __state, Exception __exception)
+    {
+        try { SupplyTracker.EndDisinfection(__state); }
+        catch (Exception error) { SupplyTracker.NoteDiagnostic("disinfection-finalizer", error); }
+        return __exception;
     }
 }

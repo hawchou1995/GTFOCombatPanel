@@ -162,7 +162,13 @@ public sealed class ImpactCounters
     // another machine - a teammate's row here, or a row that arrived over the v8 pair - cannot prove it received
     // none, so this stays false and the medical figure prints `?` instead of a zero. The flag is local: it does not
     // travel in the v8 snapshot, so an old peer's figure cannot make it true.
+    // 1.19.74: it is now the *answer* the cell prints, not only the credit that was written here - `SetMedicalCoverage`
+    // answers it again every frame from the run's coverage (`MedicalCoverage`) plus the sticky credit below.
     public bool SelfMedicalKnown;
+    // 1.19.74: this machine wrote a medical pack onto this row (that is `CreditSelfSupply(Medical)` and nothing else).
+    // It is the half of the answer above that a coverage refresh may never withdraw: a pack that was really proven and
+    // written stays known whatever the run's coverage later turns out to be.
+    public bool SelfMedicalCredited;
     // Lifetime actually lost this expedition. Healing does not offset it and a max-health change is not a
     // loss, so this figure only ever grows.
     public double HealthLost;
@@ -330,7 +336,10 @@ public sealed class ImpactCounters
                 // 1.19.41: this machine just confirmed a medical pack for this row (the receiver of a native
                 // application), so the medical figure is a *counted* one from here on. Every other row keeps
                 // `SelfMedicalKnown` false and prints `?`, never a zero it cannot prove.
+                // 1.19.74: the credit is kept apart from the answer (`SelfMedicalCredited`), because a zero this
+                // machine never credited is only counted when the run's coverage proves it - see `SetMedicalCoverage`.
                 SelfMedicalKnown = true;
+                SelfMedicalCredited = true;
                 break;
             default: if (SelfToolUses < long.MaxValue) SelfToolUses++; break;
         }
@@ -339,6 +348,14 @@ public sealed class ImpactCounters
         // keeps printing `?` rather than a set of parts that do not sum to the figure beside them.
         SelfSupplyKindsKnown = SelfAmmoUses + SelfToolUses + SelfMedicalUses == SelfSupplyUses;
     }
+    // 1.19.74: the medical figure's own answer, asked again on every frame the ledgers are read. A row this machine
+    // credited a medical pack to is known (that is the credit itself). Any other row is known only while this machine
+    // proves it saw every pack application of the run (`SupplyTracker.RefreshMedicalCoverage` hands in
+    // `MedicalCoverage.Complete`), so a zero there is a *counted* zero instead of an absence.
+    // The answer is withdrawable on purpose: a run that later loses that coverage - a seat from another machine joins
+    // mid-run, the host migrates, a give no bracket of this machine claimed appears - puts the `?` back on every row
+    // this machine did not credit itself, instead of keeping a proof that no longer holds.
+    public void SetMedicalCoverage(bool covered) { SelfMedicalKnown = SelfMedicalCredited || covered; }
     // 1.19.35 (review fix): the released one-bit form (`true` = ammo, `false` = "not ammo") is gone. It could only ever
     // credit a tool pack for `false`, while the medical path used `false` as well, so a medical pack was counted as a
     // tool pack. A kind is named at the call site now; nothing here has to guess which pack a bit meant.
@@ -387,6 +404,7 @@ public sealed class ImpactCounters
         SelfSupplyUses = SelfAmmoUses = SelfToolUses = SelfMedicalUses = 0;
         SelfSupplyKindsKnown = false;
         SelfMedicalKnown = false;
+        SelfMedicalCredited = false;
         HealthLost = 0;
         ScoutDamage = 0; ScoutDamageObserved = ScoutDamageEstimated = false;
     }
@@ -412,6 +430,7 @@ public sealed class ImpactCounters
         SelfToolUses = other.SelfToolUses; SelfMedicalUses = other.SelfMedicalUses;
         SelfSupplyKindsKnown = other.SelfSupplyKindsKnown; HealthLost = other.HealthLost;
         SelfMedicalKnown = other.SelfMedicalKnown;
+        SelfMedicalCredited = other.SelfMedicalCredited;
         ScoutDamage = other.ScoutDamage; ScoutDamageObserved = other.ScoutDamageObserved; ScoutDamageEstimated = other.ScoutDamageEstimated;
     }
     private static double Clamp01(double value) { return !double.IsFinite(value) || value < 0 ? 0 : value > 1 ? 1 : value; }
@@ -439,6 +458,11 @@ public sealed class ImpactInput
     // of `ImpactCounters`: it never enters a snapshot, a merge, a settlement cache or a score, so no packet, no
     // version and no scoring or title rule is touched by it. 0 means "nothing to show", never "zero rounds".
     public long ScanRoundsEstimated;
+    // 1.19.78: true when the figure above came off the wire - a host grouped it and told this machine. The board marks a
+    // second-hand grouping with the `~` the rest of the sheet already uses for an estimate, because on this machine it is
+    // one: the host's own board prints the same number without the marker, as the grouping its own ledger formed from the
+    // confirmations it received. A grouping nobody sent is 0 with this cleared, which is the dash.
+    public bool ScanRoundsEstimatedSecondHand;
     public ImpactCounters Counters = new ImpactCounters();
     public PlayerCombatStats Primary, Secondary, Melee;
     public string PrimaryName = string.Empty, SecondaryName = string.Empty, MeleeName = string.Empty, ToolName = string.Empty;

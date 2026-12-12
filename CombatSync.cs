@@ -131,6 +131,12 @@ internal static class CombatSync
             // 1.19.34: the pack kinds that ride beside a row. A peer that does not send them leaves that row's kinds
             // unknown - this handler is never needed to keep reading the rows that peer does send.
             SquadNet.OnSupplyKinds = OnSupplyKinds;
+            // 1.19.77: the medical receipt a peer sends about this machine's own seat. A peer that does not know the kind
+            // never sends one, and every other packet keeps its meaning.
+            SquadNet.OnMedicalReceipt = OnMedicalReceipt;
+            // 1.19.78: the rounds a host grouped for a player's marks. A peer that does not know the kind never sends one,
+            // and every other packet this build reads keeps its meaning.
+            SquadNet.OnScanRoundEstimate = OnScanRoundEstimate;
             // The transport's own gate. It answers from the same evidence the exchange does and hands over the
             // greeting the exchange reserved, so a packet the exchange should never have asked for cannot reach
             // the wire by any other route; before the configuration is read the gate refuses everything, which is
@@ -388,6 +394,8 @@ internal static class CombatSync
                 SentTo.Add(send.Target);
                 if (send.Kind == SquadSendKind.Hello) { SquadNet.SendHello(target, local, send.Generation); continue; }
                 if (send.Kind == SquadSendKind.SupplyKinds) { SquadNet.SendSupplyKinds(target, send.Kinds, send.Generation); continue; }
+                if (send.Kind == SquadSendKind.MedicalReceipt) { SquadNet.SendMedicalReceipt(target, send.Receipt, send.Generation); continue; }
+                if (send.Kind == SquadSendKind.ScanRoundEstimate) { SquadNet.SendScanRoundEstimate(target, send.Estimate, send.Generation); continue; }
                 SquadNet.SendSnapshot(target, send.Snapshot, send.Generation);
                 rows++;
                 if (firstRowPeer == 0UL) firstRowPeer = send.Target;
@@ -527,6 +535,75 @@ internal static class CombatSync
             if (Packets.Error("supply kinds", error.Message, out int occurrences))
                 Plugin.Logger.LogWarning("squad sync supply kinds could not be applied (" + occurrences + " time(s) so far): " + Short(error.Message));
         }
+    }
+
+    // 1.19.77: the medical packs a peer applied to this machine's own seat. Nothing is written here: the receipt is
+    // cached against the peer, and `Project` is the only reader - it adds the count to the row this machine draws for
+    // itself, and to no other row. The line is one per peer and per state (`SyncLogPolicy`), never one per packet.
+    //
+    // `receiptRun` is the run the receipt names, which for this kind is *this machine's* own counter echoed back by the
+    // sender (`SquadExchange.OnMedicalReceipt`), not the sender's - the two machines count their own expeditions, and the
+    // line says so rather than printing a `peerGeneration` that would be read as the sender's.
+    private static void OnMedicalReceipt(ulong sender, uint generation, MedicalReceipt receipt)
+    {
+        try
+        {
+            SquadDecision decision = Exchange.OnMedicalReceipt(sender, generation, receipt, Now);
+            if (decision.Accepted) Note(sender);
+            PacketLine("medical receipt", sender, ObjectKey(receipt.Recipient), decision.Accepted + ";" + decision.Reason, !decision.Accepted,
+                $"[DIAG] squad sync medical receipt: accepted={decision.Accepted}; peer={sender}; giver={receipt.Giver}; "
+                    + $"recipient={receipt.Recipient}; packs={receipt.Count}; receivedHere={Exchange.ReceivedReceipts}; "
+                    + $"reason={decision.Reason}; receiptRun={generation}; localGeneration={Exchange.Generation};");
+        }
+        catch (Exception error)
+        {
+            if (Packets.Error("medical receipt", error.Message, out int occurrences))
+                Plugin.Logger.LogWarning("squad sync medical receipt could not be applied (" + occurrences + " time(s) so far): " + Short(error.Message));
+        }
+    }
+
+    // 1.19.77: one native pack application this machine bracketed, handed the receivers it proved. `SupplyTracker`
+    // calls this from `EndApply`; the rule itself (`MedicalReceiptLedger.NoteApplied`) takes plain numbers, so the
+    // shipped decision and the tested decision are the same code.
+    internal static int NoteMedicalPackApplied(in PackApplyResult result, Func<ulong, MedicalReceiptTarget> target)
+    {
+        try { return Exchange.NoteApplied(result, target); }
+        catch (Exception error) { Plugin.Logger?.LogWarning("squad sync medical receipt capture was skipped once: " + error.Message); return 0; }
+    }
+
+    // 1.19.78: the rounds a host grouped for one player's confirmed Bio Tracker marks. Nothing is written here either:
+    // the grouping is cached against the player it describes, and the settlement board is the only reader - it stands in
+    // the activation-count slot only where no measured count exists, and it is printed as the estimate it is.
+    //
+    // `generation` is *this machine's* own run counter, echoed back by the host that grouped the marks; the exchange
+    // refuses a grouping that names any other run, and the line prints both numbers so a refusal says which run it
+    // claimed. The message carries no counter of the sender's to adopt, so it can neither establish nor repair one.
+    private static void OnScanRoundEstimate(ulong sender, uint generation, ScanRoundEstimate estimate)
+    {
+        try
+        {
+            SquadDecision decision = Exchange.OnScanRoundEstimate(sender, generation, estimate, Now);
+            if (decision.Accepted) Note(sender);
+            PacketLine("scan estimate", sender, ObjectKey(estimate.Owner), decision.Accepted + ";" + decision.Reason, !decision.Accepted,
+                $"[DIAG] squad sync scan estimate: accepted={decision.Accepted}; peer={sender}; owner={estimate.Owner}; "
+                    + $"rounds={estimate.Rounds}; held={Exchange.ScanEstimateInbox.Count}; run={generation}; "
+                    + $"reason={decision.Reason};");
+        }
+        catch (Exception error)
+        {
+            if (Packets.Error("scan estimate", error.Message, out int occurrences))
+                Plugin.Logger.LogWarning("squad sync scan estimate could not be applied (" + occurrences + " time(s) so far): " + Short(error.Message));
+        }
+    }
+
+    // What this machine was told the squad's current host grouped for one player, or 0 when it was told nothing. The
+    // settlement board asks this only for a row that carries no measured count of its own, on a machine that is not the
+    // host - the host groups its own figures locally (`ScanRoundEstimates`). The box is asked for one authority only, so a
+    // grouping the roster's previous host formed answers 0 rather than standing in for this one.
+    internal static long ReceivedScanRounds(ImpactCounters counters, ulong owner)
+    {
+        try { return Exchange.ReceivedScanRounds(counters, owner); }
+        catch (Exception) { return 0L; }
     }
 
     private static void OnProtocolMismatch(ulong senderLookup, uint version)

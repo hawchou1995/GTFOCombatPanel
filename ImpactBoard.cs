@@ -544,9 +544,11 @@ public static class ImpactBoard
     //   * a measured activation count this machine trusts - the holder's readable cooldown (including a counted
     //     zero) or a positive count that player's machine reported: the count, the first marks and the cumulative
     //     marks, estimate marker and all, exactly as that row printed it before 1.19.64;
-    //   * no measured count, but the host grouped this player's confirmed marks: the batch count fills that same
-    //     slot as a plain number (`扫描 2 次` / `scan 2x`), so the row that used to print `扫描 — 次` beside its
-    //     marks now prints the figure there. It carries no `~`, no 约, no （估算）/est. and no second clause;
+    //   * no measured count, but a host grouped this player's confirmed marks: the batch count fills that same slot
+    //     (`扫描 2 次` / `scan 2x`), so the row that used to print `扫描 — 次` beside its marks now prints the figure there.
+    //     The host that formed the grouping prints it bare, as its own ledger's figure; a machine that was told it by
+    //     another host prints the same number behind the `~` the rest of the sheet already uses for an estimate, because
+    //     on that machine the figure really is one. No 约, no （估算）/est. and no second clause in either case;
     //   * no measured count and no estimate, but marks this machine really counted: `扫描 — 次` for the count
     //     nobody could observe, then the first and the cumulative marks as the numbers they are - a first-mark
     //     zero included, because a sweep made entirely of repeats is a counted zero and not an absence;
@@ -558,7 +560,7 @@ public static class ImpactBoard
             ? CombatStrings.ToolScan(counters.ScanEstimated, Count(counters.ScanUses),
                 Count(counters.ScanFirstMarks), Count(counters.ScanMarks))
             : entry.Input.ScanRoundsEstimated > 0
-                ? CombatStrings.ToolScan(false, Count(entry.Input.ScanRoundsEstimated),
+                ? CombatStrings.ToolScan(entry.Input.ScanRoundsEstimatedSecondHand, Count(entry.Input.ScanRoundsEstimated),
                     Count(counters.ScanFirstMarks), Count(counters.ScanMarks))
                 : counters.ScanFirstMarks > 0 || counters.ScanMarks > 0
                     ? CombatStrings.ToolScan(counters.ScanEstimated, CombatStrings.Placeholder,

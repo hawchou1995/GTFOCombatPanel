@@ -5019,7 +5019,24 @@ internal static class ResultsDisplay
             // measured figure always wins, even when it is smaller than the estimate this host accumulated. It also
             // answers 0 to a machine that is not a readable host (`HostProven`, the one role read this file owns),
             // so a row keeps its dash after a host migration instead of showing the previous host's figure.
-            input.ScanRoundsEstimated = ScanRoundEstimates.Display(player.Impact, player.Lookup, HostProven());
+            bool hostRole = HostProven();
+            input.ScanRoundsEstimated = ScanRoundEstimates.Display(player.Impact, player.Lookup, hostRole);
+            input.ScanRoundsEstimatedSecondHand = false;
+            // 1.19.78: a machine that is not the host groups nothing itself - it never receives another player's native tag
+            // confirmations and never reads that player's scanner cooldown - so the only grouping it can print is the one
+            // this squad's host formed and sent. `ScanRoundEstimateInbox.Display` applies the same gate the host's own
+            // ledger applies (a measured count, a counted zero included, always wins), and the cell prints it marked as an
+            // estimate because it was formed on another machine. A host that answered nothing sends nothing, and the row
+            // keeps the dash it printed before: nothing here is derived from a mark total.
+            if (!hostRole && input.ScanRoundsEstimated <= 0)
+            {
+                long told = CombatSync.ReceivedScanRounds(player.Impact, player.Lookup);
+                if (told > 0)
+                {
+                    input.ScanRoundsEstimated = told;
+                    input.ScanRoundsEstimatedSecondHand = true;
+                }
+            }
             input.PrimaryName = Name(primary);
             input.SecondaryName = Name(secondary);
             input.MeleeName = Name(melee);

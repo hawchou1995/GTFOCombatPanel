@@ -16,6 +16,13 @@ public enum SquadPacketKind
     Snapshot,
     // 1.19.34: the pack kinds that ride beside a snapshot (see `SyncProtocol.SupplyKinds`).
     SupplyKinds,
+    // 1.19.77: the medical receipt a peer sends about this machine's own seat (see `MedicalReceipt`).
+    MedicalReceipt,
+    // 1.19.78: the host's grouping of one player's scan rounds, sent beside the row a client already holds (see
+    // `ScanRoundEstimate`).
+    ScanRoundEstimate,
+    // A packet of ours whose kind this build does not know (a newer build's extension). It is consumed, never handed
+    // to the game, and never read as anything.
     Unknown
 }
 
@@ -29,16 +36,36 @@ public readonly struct SquadPacket
     public readonly SyncSnapshot Snapshot;
     // Set only for `SupplyKinds`; zero everywhere else.
     public readonly SyncProtocol.SupplyKinds Kinds;
+    // 1.19.77: set only for `MedicalReceipt`; zero everywhere else.
+    public readonly MedicalReceipt Receipt;
+    // 1.19.78: set only for `ScanRoundEstimate`; zero everywhere else.
+    public readonly ScanRoundEstimate ScanEstimate;
 
     internal SquadPacket(SquadPacketKind kind, ulong sender, uint generation, uint version, in SyncSnapshot snapshot)
     {
         Kind = kind; Sender = sender; Generation = generation; Version = version; Snapshot = snapshot; Kinds = default;
+        Receipt = default; ScanEstimate = default;
     }
 
     internal SquadPacket(SquadPacketKind kind, ulong sender, uint generation, uint version, in SyncSnapshot snapshot, in SyncProtocol.SupplyKinds kinds)
     {
         Kind = kind; Sender = sender; Generation = generation; Version = version; Snapshot = snapshot; Kinds = kinds;
+        Receipt = default; ScanEstimate = default;
     }
+    // The receipt body comes first so this overload can never be confused with the snapshot one by a `default` argument.
+    internal SquadPacket(in MedicalReceipt receipt, SquadPacketKind kind, ulong sender, uint generation, uint version)
+    {
+        Kind = kind; Sender = sender; Generation = generation; Version = version; Snapshot = default; Kinds = default;
+        Receipt = receipt; ScanEstimate = default;
+    }
+
+    // The grouping body comes first for the same reason the receipt's does: a `default` argument can never pick it.
+    internal SquadPacket(in ScanRoundEstimate estimate, SquadPacketKind kind, ulong sender, uint generation, uint version)
+    {
+        Kind = kind; Sender = sender; Generation = generation; Version = version; Snapshot = default; Kinds = default;
+        Receipt = default; ScanEstimate = estimate;
+    }
+
     public bool IsOurs { get { return Kind != SquadPacketKind.Foreign; } }
 }
 
@@ -67,6 +94,12 @@ public static class SquadPackets
     // 1.19.34: `ulong owner + four counts`, one packet of its own (see `SyncProtocol.SupplyKinds`).
     public static int SupplyKindsBytes { get { return HeaderBytes + SyncProtocol.SupplyKindsSize; } }
 
+    // 1.19.77: `ulong giver + ulong recipient + uint count`, one packet of its own (see `MedicalReceipt`).
+    public static int MedicalReceiptBytes { get { return HeaderBytes + SyncProtocol.MedicalReceiptSize; } }
+
+    // 1.19.78: `ulong owner + uint rounds`, one packet of its own (see `ScanRoundEstimate`).
+    public static int ScanRoundEstimateBytes { get { return HeaderBytes + SyncProtocol.ScanRoundEstimateSize; } }
+
     public static byte[] Hello(ulong sender, uint generation, uint version)
     {
         var packet = new byte[HelloBytes];
@@ -91,6 +124,30 @@ public static class SquadPackets
         byte[] body = SyncProtocol.EncodeSupplyKinds(kinds);
         var packet = new byte[HeaderBytes + body.Length];
         WriteHeader(packet, SyncProtocol.KindSupplyKinds, generation, version);
+        Buffer.BlockCopy(body, 0, packet, HeaderBytes, body.Length);
+        return packet;
+    }
+
+    // 1.19.77: the medical receipt, one packet beside the row. Same envelope, same key, magic and protocol version -
+    // a peer that knows kind 3 but not kind 4 reads the header, answers `Unknown` and consumes it, so no row, no pack
+    // kind and no other packet of this build changes shape or meaning.
+    public static byte[] MedicalReceiptPacket(in MedicalReceipt receipt, uint generation, uint version)
+    {
+        byte[] body = SyncProtocol.EncodeMedicalReceipt(receipt);
+        var packet = new byte[HeaderBytes + body.Length];
+        WriteHeader(packet, SyncProtocol.KindMedicalReceipt, generation, version);
+        Buffer.BlockCopy(body, 0, packet, HeaderBytes, body.Length);
+        return packet;
+    }
+
+    // 1.19.78: the host's grouping, one packet beside the row. Same envelope, same key, magic and protocol version - a
+    // peer that knows kinds 1-4 but not kind 5 reads the header, answers `Unknown` and consumes it, so no row, pack kind,
+    // receipt or greeting of this build changes shape or meaning.
+    public static byte[] ScanRoundEstimatePacket(in ScanRoundEstimate estimate, uint generation, uint version)
+    {
+        byte[] body = SyncProtocol.EncodeScanRoundEstimate(estimate);
+        var packet = new byte[HeaderBytes + body.Length];
+        WriteHeader(packet, SyncProtocol.KindScanRoundEstimate, generation, version);
         Buffer.BlockCopy(body, 0, packet, HeaderBytes, body.Length);
         return packet;
     }
@@ -137,6 +194,22 @@ public static class SquadPackets
                 return SyncProtocol.DecodeSupplyKinds(buffer, HeaderBytes, length - HeaderBytes, out SyncProtocol.SupplyKinds kinds)
                     ? new SquadPacket(SquadPacketKind.SupplyKinds, 0, generation, protocol, default, kinds)
                     : new SquadPacket(SquadPacketKind.Malformed, 0, generation, protocol, default);
+            case SyncProtocol.KindMedicalReceipt:
+                // The same exact-length rule once more. A body that does not decode into a receipt this build would
+                // accept is a disagreement about the format, and the packet is consumed either way.
+                if (length - HeaderBytes != SyncProtocol.MedicalReceiptSize)
+                    return new SquadPacket(SquadPacketKind.Malformed, 0, generation, protocol, default);
+                return SyncProtocol.DecodeMedicalReceipt(buffer, HeaderBytes, length - HeaderBytes, out MedicalReceipt receipt)
+                    ? new SquadPacket(receipt, SquadPacketKind.MedicalReceipt, 0, generation, protocol)
+                    : new SquadPacket(SquadPacketKind.Malformed, 0, generation, protocol, default);
+            case SyncProtocol.KindScanRoundEstimate:
+                // The same exact-length rule again. A body that does not decode into a grouping this build would accept is
+                // a disagreement about the format, and the packet is consumed either way.
+                if (length - HeaderBytes != SyncProtocol.ScanRoundEstimateSize)
+                    return new SquadPacket(SquadPacketKind.Malformed, 0, generation, protocol, default);
+                return SyncProtocol.DecodeScanRoundEstimate(buffer, HeaderBytes, length - HeaderBytes, out ScanRoundEstimate grouping)
+                    ? new SquadPacket(grouping, SquadPacketKind.ScanRoundEstimate, 0, generation, protocol)
+                    : new SquadPacket(SquadPacketKind.Malformed, 0, generation, protocol, default);
             default:
                 return new SquadPacket(SquadPacketKind.Unknown, 0, generation, protocol, default);
         }
@@ -175,6 +248,10 @@ public static class SquadPackets
             // 1.19.34: the pack kinds ride in their own packet, so a build that does not know the kind still frames it
             // when it can, and one that does not know it at all answers `Unknown` and consumes it (see `Parse`).
             case SyncProtocol.KindSupplyKinds: framed = SupplyKindsBytes; break;
+            case SyncProtocol.KindMedicalReceipt: framed = MedicalReceiptBytes; break;
+            // 1.19.78: the host's grouping of one player's confirmed marks, framed by its own kind so a build that does
+            // not know it still measures the packet and answers `Unknown`.
+            case SyncProtocol.KindScanRoundEstimate: framed = ScanRoundEstimateBytes; break;
             default: return 0;
         }
         return available >= framed ? framed : 0;

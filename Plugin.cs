@@ -154,6 +154,9 @@ public sealed class Plugin : BasePlugin
         // metric instead of silently measuring something else. Installed after `PatchAll` so its own diagnostic
         // line is the last word on what this build actually hooked.
         PackApplicationPatches.Install(harmony);
+        // 1.19.73: the same treatment for the one edge that shows a pack charge spent on another machine. A
+        // missing target is one diagnostic line that says the medical figure stays unknown, never a failed load.
+        PackChargePatches.Install(harmony);
         EwcProjectileBridge.EnsureInitialized();
         AddComponent<PanelBehaviour>();
         CombatSync.Register();

@@ -26,6 +26,7 @@ internal static class Release11935Scenarios
         AnUnsplitCellPrintsItsAmmoAndTwoUnknownKinds(check);
         AMedicalPackIsNeverAToolPack(check);
         TheSettlementMirrorTakesOneSideWhole(check);
+        MedicalEvidenceStaysWithTheSelectedSplit(check);
         ASeededSeatWithoutItsObservationIsCountedNotGuessed(check);
         Wiring(check);
     }
@@ -102,6 +103,25 @@ internal static class Release11935Scenarios
         tool.CreditSelfSupply(SupplyPackKind.Tool);
         check(tool.SelfToolUses == 1 && tool.SelfMedicalUses == 0 && tool.SelfAmmoUses == 0,
             "while a class-channel refill counts as the tool pack, and only as that");
+    }
+
+    private static void MedicalEvidenceStaysWithTheSelectedSplit(Action<bool, string> check)
+    {
+        var rows = new SettlementRows();
+        var unconfirmed = new CombatPlayer(Mirrored);
+        unconfirmed.Impact.SelfSupplyUses = 100;
+        unconfirmed.Impact.SelfAmmoUses = 100;
+        unconfirmed.Impact.SelfSupplyKindsKnown = true;
+        rows.Update(new[] { unconfirmed }, 9);
+        var confirmed = new CombatPlayer(Mirrored);
+        confirmed.Impact.CreditSelfSupply(SupplyPackKind.Medical);
+        var merged = rows.Update(new[] { confirmed }, 9)[0].Impact;
+        check(merged.SelfSupplyUses == 100 && merged.SelfAmmoUses == 100 && merged.SelfSupplyKindsKnown
+            && merged.SelfMedicalUses == 0 && !merged.SelfMedicalKnown,
+            "a retained supply split never borrows medical confirmation from a different snapshot");
+        check(CombatStrings.SupplyCell("80.9%", merged.SelfSupplyUses, merged.SelfAmmoUses, merged.SelfToolUses,
+            merged.SelfMedicalUses, merged.SelfSupplyKindsKnown, merged.SelfMedicalKnown).EndsWith("/ " + CombatStrings.Unknown, StringComparison.Ordinal),
+            "the retained split's unconfirmed medical zero remains unknown");
     }
 
     // ---- 3. an unsplit pair moves as one block -----------------------------------------------------------------------

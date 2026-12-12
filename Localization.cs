@@ -531,9 +531,8 @@ public static class CombatStrings
     // three kind fields are what replaced the released "all packs" total, so that total is no longer a field of its own
     // fields are what replaced the released "all packs" total, so that total is no longer a field of its own and
     // there is no fifth one. A row whose split cannot be printed therefore prints the ammo part it really sent - a
-    // figure that arrived, shown exactly as it arrived - and `?` in the two kind fields. Where the remainder is a
-    // *proven* zero (the total is exactly its ammo part, so there is nothing left to be a tool or a medical pack)
-    // the two kinds print a counted zero instead. No raw number is changed, and nothing here feeds the score.
+    // figure that arrived, shown exactly as it arrived. A balanced split describes recorded events, not coverage:
+    // a zero medical count requires independent medical evidence. No raw number or score changes.
     public static string SupplyCell(string efficiency, long totalUses, long ammoUses, long toolUses, long medicalUses, bool kindsKnown, bool medicalKnown = true)
     {
         long total = totalUses > 0 ? totalUses : 0, ammo = ammoUses > 0 ? ammoUses : 0;
@@ -545,7 +544,8 @@ public static class CombatStrings
         // a measurement ("no tool pack was consumed"); neither of those is one, so the two kind fields print `?` and the
         // ammo figure that did arrive stays exactly as it is.
         bool describesTheTotal = kindsKnown && ammo + tool + medical == total;
-        if (describesTheTotal) return Compound(efficiency, Count(ammo), Count(tool), Count(medical));
+        if (describesTheTotal)
+            return Compound(efficiency, Count(ammo), Count(tool), medical > 0 || medicalKnown ? Count(medical) : Unknown);
         // What the total holds beyond its ammo part: unknown when there is a remainder, and a *proven* zero when the total is
         // exactly its ammo part (there is no remainder left to be a tool or a medical pack). The ammo figure is printed either
         // way: it travelled, it is a measurement, and it is the one kind this build can name without a split.

@@ -122,6 +122,11 @@ internal static class CombatTracker
         ReviveLedger.Clear();
         InterruptedFrame.Clear();
         SupplyTracker.Reset(); HealthLossPatches.Reset();
+        // 1.19.74 fix: the medical column's run anchor belongs to this same edge, and it reads the edge the way
+        // `Spawns.Begin` above does: `Generating` means this machine was waiting for the level, so the run began here.
+        // A reset raised from `InLevel` is a machine that walked into a level already running (a mod loaded mid-run),
+        // and it may report its own observation but never the whole run.
+        SupplyTracker.BeginMedicalRun(SNet.IsMaster, state == eGameStateName.Generating);
         EwcProjectileBridge.ResetExpedition();
 #if EWC_PRESENT
         EwcBridge.ResetExpedition();

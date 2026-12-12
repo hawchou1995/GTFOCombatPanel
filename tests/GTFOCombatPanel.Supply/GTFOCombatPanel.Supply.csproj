@@ -17,10 +17,22 @@
   <ItemGroup>
     <Compile Include="..\..\SupplyUse.cs" Link="SupplyUse.cs" />
     <Compile Include="..\..\PackApplication.cs" Link="PackApplication.cs" />
+    <!-- 1.19.73: the pack charge that was spent on another machine is the credential; this ledger is pure numbers and
+         is exercised as the production path (it writes through `MedicalPackCredit.Apply`, which the bracket uses too). -->
+    <Compile Include="..\..\MedicalPackEvidence.cs" Link="MedicalPackEvidence.cs" />
     <Compile Include="..\..\ImpactMetrics.cs" Link="ImpactMetrics.cs" />
     <!-- 1.19.62: `ImpactReport` carries the round's created-enemy figure, so the ledger that supplies it is linked here too. -->
     <Compile Include="..\..\SquadSpawns.cs" Link="SquadSpawns.cs" />
     <Compile Include="..\..\CombatStats.cs" Link="CombatStats.cs" />
     <Compile Include="..\..\Localization.cs" Link="Localization.cs" />
+    <!-- 1.19.74: whether a row's medical zero is a *counted* zero is a pure rule, so it is exercised as the production
+         rule (`MedicalCoverage.Complete`), not as a copy of it. -->
+    <!-- 1.19.75: the supply plan's own unit (the receiver's HealthMax) and the disinfection pack's plan/removal rules are
+         plain numbers, so they are exercised as the production rules (`SupplyEfficiency`, `DisinfectionGiveLedger`). -->
+    <Compile Include="..\..\SupplyEfficiency.cs" Link="SupplyEfficiency.cs" />
+    <!-- 1.19.75 closure: the disinfection give's own bracket (publish last, pop exactly, never clear an outer give) is
+         plain state too, so `SupplyTracker` drives this file and the cases below drive the same file. -->
+    <Compile Include="..\..\DisinfectionBracket.cs" Link="DisinfectionBracket.cs" />
+    <Compile Include="..\..\MedicalCoverage.cs" Link="MedicalCoverage.cs" />
   </ItemGroup>
 </Project>

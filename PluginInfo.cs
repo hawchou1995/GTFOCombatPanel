@@ -181,5 +181,7 @@ internal static class PluginInfo
     // scan is still counted, including a sweep of enemies the squad already has. That numeric rule is the whole source
     // change: display, layout, scoring, protocol, bots and remote estimates are untouched, and this number carries it.
     // 1.19.71: default settlement bounds and glyphs depend on the window, not on native page elements.
-    internal const string Version = "1.19.71";
+    // 1.19.72–79: receiver-side medical counts, supply efficiency and remote scan rounds.
+    // The v8 snapshot size is unchanged. Receipts and estimates use separate packet kinds.
+    internal const string Version = "1.19.79";
 }

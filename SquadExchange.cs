@@ -24,7 +24,7 @@ public readonly struct SquadPeer
 
 // 1.19.34: `SupplyKinds` carries the split of a row's own pack use, which travels beside the row rather than inside it so
 // that a peer on the v8 protocol keeps reading every row this build sends.
-public enum SquadSendKind { Hello, Snapshot, SupplyKinds }
+public enum SquadSendKind { Hello, Snapshot, SupplyKinds, MedicalReceipt, ScanRoundEstimate }
 
 // One packet the exchange wants put on the wire this tick. The exchange never touches SNet itself, which
 // is what lets the whole exchange be driven in memory by the headless suite.
@@ -35,22 +35,48 @@ public readonly struct SquadSend
     public readonly SyncSnapshot Snapshot;
     // 1.19.34: set for `SupplyKinds` only, where the snapshot is default.
     public readonly SyncProtocol.SupplyKinds Kinds;
+    // 1.19.77: set for `MedicalReceipt` only, where the snapshot and the kinds are default.
+    public readonly MedicalReceipt Receipt;
+    // 1.19.78: set for `ScanRoundEstimate` only, where the snapshot, the kinds and the receipt are default.
+    public readonly ScanRoundEstimate Estimate;
     public readonly uint Generation;
 
     public SquadSend(SquadSendKind kind, ulong target, in SyncSnapshot snapshot, uint generation)
     {
-        Kind = kind; Target = target; Snapshot = snapshot; Kinds = default; Generation = generation;
+        Kind = kind; Target = target; Snapshot = snapshot; Kinds = default; Receipt = default;
+        Estimate = default; Generation = generation;
     }
 
     private SquadSend(SquadSendKind kind, ulong target, in SyncSnapshot snapshot, in SyncProtocol.SupplyKinds kinds, uint generation)
     {
-        Kind = kind; Target = target; Snapshot = snapshot; Kinds = kinds; Generation = generation;
+        Kind = kind; Target = target; Snapshot = snapshot; Kinds = kinds; Receipt = default;
+        Estimate = default; Generation = generation;
+    }
+
+    private SquadSend(SquadSendKind kind, ulong target, in MedicalReceipt receipt, uint generation)
+    {
+        Kind = kind; Target = target; Snapshot = default; Kinds = default; Receipt = receipt;
+        Estimate = default; Generation = generation;
+    }
+
+    private SquadSend(SquadSendKind kind, ulong target, in ScanRoundEstimate estimate, uint generation)
+    {
+        Kind = kind; Target = target; Snapshot = default; Kinds = default; Receipt = default;
+        Estimate = estimate; Generation = generation;
     }
 
     // 1.19.34: the kinds packet. A factory rather than an overload, so a caller that passes `default` for a body keeps
     // resolving to the snapshot constructor instead of becoming ambiguous.
     public static SquadSend OfSupplyKinds(ulong target, in SyncProtocol.SupplyKinds kinds, uint generation)
         => new SquadSend(SquadSendKind.SupplyKinds, target, default, kinds, generation);
+
+    // 1.19.77: the medical receipt, addressed to the one seat it names.
+    public static SquadSend OfMedicalReceipt(ulong target, in MedicalReceipt receipt, uint generation)
+        => new SquadSend(SquadSendKind.MedicalReceipt, target, receipt, generation);
+
+    // 1.19.78: the host's grouping of one player's scan rounds, addressed to one peer and about one player.
+    public static SquadSend OfScanRoundEstimate(ulong target, in ScanRoundEstimate estimate, uint generation)
+        => new SquadSend(SquadSendKind.ScanRoundEstimate, target, estimate, generation);
 }
 
 // What the exchange decided about one received packet, with everything the diagnostic line needs: who it
@@ -112,10 +138,23 @@ internal sealed class SquadExchange
     private readonly SnapshotCache Cache = new SnapshotCache();
     // The gate on this machine's own transmissions: a peer with no evidence here is sent nothing at all.
     private readonly SquadCapability Discovery = new SquadCapability();
+    // 1.19.77: the medical packs this machine applied to another seat, and the ones a peer says it applied to this
+    // machine's own seat. Independent of the capture store and of every other ledger: nothing here is ever written
+    // into a row except through `Project`, which the display path calls on a clone. The two halves are run-fenced from
+    // the *recipient's* counter (`MedicalReceiptLedger`), because the two machines count their own expeditions.
+    private readonly MedicalReceiptLedger Receipts = new MedicalReceiptLedger();
+    // 1.19.78: the rounds a host grouped for other players, as this machine was told them. Its own box, its own
+    // lifecycle: nothing here is a measurement and nothing here touches a capture row.
+    private readonly ScanRoundEstimateInbox ScanEstimates = new ScanRoundEstimateInbox();
     private readonly List<SquadPeer> Peers = new List<SquadPeer>();
     // The lookups the previous roster held, so a seat that changed hands is noticed and forgotten.
     private readonly List<ulong> Known = new List<ulong>();
 
+    // The lookup a client's master carries when the roster could not name one: "a vanilla host", which never answers and is
+    // never a peer. It is named here because two other places have to tell it apart from a real authority - the display
+    // path (which asks the estimate box for the authority it holds instead of answering the dash) and the roster rebuild
+    // (which must not treat a frame of it as a change of hands).
+    internal const ulong PlaceholderAuthority = 1UL;
     private ulong _local;
     private bool _localIsMaster;
     private uint _generation = 1;
@@ -253,6 +292,10 @@ internal sealed class SquadExchange
     // counter moves so that a packet still in flight from it cannot land in the new one's counters.
     internal void ResetForExpedition()
     {
+        // 1.19.77: a receipt counts a pack of the run that just ended. Both halves - what this machine owed another seat
+        // and what a peer said it applied here - go with the cached rows, the handshake and the probe.
+        Receipts.Clear();
+        ScanEstimates.Clear();
         Cache.Clear();
         _squadTotal = null; _squadTotalPartial = false;
         Handshake.Reset();
@@ -275,6 +318,9 @@ internal sealed class SquadExchange
     // which run they were in and every row they described all belong to the session that just ended.
     internal void ResetPeers()
     {
+        // 1.19.77: the receipts describe the session that just ended, exactly like the rows and the handshakes above.
+        Receipts.Clear();
+        ScanEstimates.Clear();
         Cache.Clear();
         _squadTotal = null; _squadTotalPartial = false;
         Handshake.Reset();
@@ -309,10 +355,20 @@ internal sealed class SquadExchange
         if (_local != 0UL && localIsMaster) master = _local;
         // A client whose roster does not name a master still has one: the vanilla host, which never answers.
         // Nothing is ever cached for it, but authority has to know that somebody else is the host.
-        if (!localIsMaster && master == 0) master = 1UL;
+        if (!localIsMaster && master == 0) master = PlaceholderAuthority;
         if (master != _master)
         {
             _master = master;
+            // 1.19.78: a grouping the previous authority sent described rows that authority measured, and it is dropped
+            // with them. This machine's own run is unchanged by a migration, so no run counter can fence them.
+            //
+            // Two cases are deliberately not a migration. A roster read that came back empty is the frame in which the
+            // slot list cannot be read: it clears nothing here, and the figure a peer really sent stays. And a master
+            // that comes back to the authority whose rows this box already holds - the case an unreadable frame produces,
+            // because it sends the master through the placeholder `1UL` - is that same authority returning, so its figure
+            // is not cleared a second time by its own return (`ScanRoundEstimateInbox.Holds`). Only a real change of
+            // hands, a lobby that ended or a seat that left empties it.
+            if (Peers.Count > 0 && !ScanEstimates.Holds(master)) ScanEstimates.Clear();
             Cache.Clear();
             _squadTotal = null; _squadTotalPartial = false;
             Handshake.Reset();
@@ -325,8 +381,18 @@ internal sealed class SquadExchange
 
     // A peer that is no longer slotted is dropped from the bookkeeping, so a player who later sits in that
     // seat is greeted as the newcomer it is rather than inheriting the previous occupant's run counter.
+    //
+    // 1.19.77: only a roster that answered can retire a seat. `CombatSync.Roster` answers with an empty list for the
+    // frames in which the game's own slot list cannot be read (`SNet.Slots` null, or the read throwing - the frames in
+    // which the network is closing), and treating that as "everybody left" threw away figures those peers had really
+    // produced: the medical receipts a peer proved it applied to this seat are the clearest of them, because no later
+    // packet repeats a count that was already sent. An empty roster is therefore "nothing is known this frame" and the
+    // bookkeeping is left exactly as it was; the departures that are real are the ones a roster that holds somebody
+    // reports, and the two confirmed clears - a new expedition (`ResetForExpedition`) and a new lobby or role
+    // (`ResetPeers`) - are what empties everything.
     private void Prune()
     {
+        if (Peers.Count == 0) return;
         bool removedCachedRow = false;
         for (int index = Known.Count - 1; index >= 0; index--)
         {
@@ -340,6 +406,13 @@ internal sealed class SquadExchange
             Discovery.Forget(lookup);
             bool hadCachedRow = Cache.Has(lookup);
             Cache.Remove(lookup);
+            // 1.19.79: a seat that left is owed no receipt any more - that count was addressed to a player who is gone -
+            // but what it told this machine about this machine's own seat stays: a pack it applied here was consumed
+            // here, and a departure cannot un-consume it. A later occupant is a different lookup and inherits neither
+            // figure; the ledger's own `Forget` carries the rest of the rule.
+            Receipts.Forget(lookup);
+            // 1.19.78: a seat that left carries no grouping into the expedition either - a later occupant must not inherit it.
+            ScanEstimates.Forget(lookup);
             removedCachedRow |= hadCachedRow;
             Report("[DIAG] squad roster departed: lookup=" + lookup + "; cachedRowRemoved="
                 + hadCachedRow.ToString().ToLowerInvariant() + "; handshake state removed.");
@@ -446,7 +519,28 @@ internal sealed class SquadExchange
         }
         if (now < _nextSnapshot) return sends;
         _nextSnapshot = now + SnapshotSeconds;
-        CombatPlayer own = Find(measured, _local);
+        // 1.19.79: whether a medical receipt may travel at all on this tick. It used to travel only from a client whose
+        // host had not answered, because a host that runs this build was assumed to describe every seat itself. It does
+        // not describe a seat to *that seat*: a row about this machine is merged with `own = true` and a split about this
+        // machine's own row is refused at the door, so the machine that opened the pack is the only witness of what it
+        // put on somebody else's row - on either role, and whatever the host answers. What keeps it bounded is unchanged:
+        // only a peer that proved it runs this build is addressed, only the run that peer itself confirmed is named, and
+        // only a count this machine really owes travels.
+        bool receiptsMayTravel = Receipts.OutboundRecipients > 0;
+        // 1.19.77: the row this machine sends is the row it draws for itself. A medical pack another machine applied to
+        // this seat is this seat's own consumption, so it belongs on the row this machine owns - and the other clients,
+        // which were not there when it was applied and run no native bracket for it, can only learn it from here. The
+        // receipt half is written into a *clone* (`CombatMerge.Project`), so the capture store keeps exactly what this
+        // machine measured, and the split beside the row comes from the same clone, which is what keeps
+        // `total == ammo + tool + medical` true for every pair this build sends.
+        //
+        // 1.19.79: on the HOST the receipt half stays out of its own row, exactly as in 1.19.78. A host already counts
+        // the packs other players apply to its own seat through its own evidence path (`SupplyTracker.NoteRemotePack` ->
+        // `MedicalPackEvidence.Settle` -> `Credit.Apply`, which runs only on the host and only for a giver that is
+        // neither local nor a bot), so adding the receipt on top would print two packs for one application. The receipt
+        // exists for the machine that was *not* there - a client, whose `ShouldTrack` holds only its own row and whose
+        // remote-heal path is refused by that same `!SNet.IsMaster` gate.
+        CombatPlayer own = ProjectOwn(Find(measured, _local), _localIsMaster ? 0 : Receipts.Received());
         foreach (SquadPeer peer in Peers)
         {
             if (!peer.IsHuman || peer.IsLocal) continue;
@@ -455,14 +549,38 @@ internal sealed class SquadExchange
             // handler for one. The receiver still decides what it will take (the sender must be in its roster, and
             // a row about somebody else is only taken from its host).
             if (!CarriesRows(Discovery.EvidenceOf(peer.Lookup))) continue;
+            // 1.19.79: what this machine applied to *that* peer's own seat, beside the row it may also send. It travels
+            // from a client and from a host, whatever the squad's host answered, and only to a peer that proved it runs
+            // this build by sending this machine a packet of it. The body names the pair it counts, so no other receiver
+            // can ever be handed it, and it does not depend on this machine holding a row of its own.
+            //
+            // This block is asked BEFORE the role branch on purpose: a host measures every row it relays, but a relayed
+            // row cannot carry "what I applied to *your* seat" - that is the one figure only this machine knows, and the
+            // earlier shape (`HostRows(...); continue;`) put it after a `continue` and never sent it to anybody.
+            //
+            // The run in the envelope is *that peer's* run counter, not this machine's (`MedicalReceiptLedger`): the two
+            // machines count their own expeditions, so the only number the receiving side can fence the receipt against
+            // is its own - and this machine stamps the one it has confirmed from the peer's own packets. A peer whose
+            // counter has not been heard yet has nothing to stamp, so no receipt is sent to it at all, and a count
+            // accrued against another of its runs is refused rather than relabelled with this one.
+            // A receipt is never addressed to the seat this roster names as the host: that machine counts what is
+            // applied to it on its own evidence path, so the packet could only be refused there (see `OnMedicalReceipt`).
+            if (receiptsMayTravel && Discovery.EvidenceOf(peer.Lookup) == SquadEvidence.Proven
+                && !peer.IsMaster && peer.Lookup != _master)
+            {
+                uint peerRun = GenerationOf(peer.Lookup);
+                if (Receipts.TryOutbound(_local, peer.Lookup, peerRun, out MedicalReceipt receipt))
+                    sends.Add(SquadSend.OfMedicalReceipt(peer.Lookup, receipt, peerRun));
+            }
             if (_localIsMaster)
             {
+                // Every row this host measured, that peer's own included.
                 HostRows(measured, peer.Lookup, sends);
-                continue;
             }
-            if (own == null) continue;
-            // A client sends no squad total: only the host can add the four columns up, and a share of a
-            // total this machine guessed at would be a lie printed as a percentage.
+            // A host already sent this peer its own row in `HostRows`; a client sends no squad total, because only the
+            // host can add the four columns up and a share of a total this machine guessed at would be a lie printed as
+            // a percentage.
+            if (_localIsMaster || own == null) continue;
             sends.Add(new SquadSend(SquadSendKind.Snapshot, peer.Lookup,
                 SyncProtocol.Capture(own, _primarySlot, _specialSlot, _classSlot, _meleeSlot, 0, false), _generation));
             // 1.19.34: the split of this row's own pack use, beside it. Only the machine that owns the backpack can say
@@ -471,6 +589,22 @@ internal sealed class SquadExchange
                 sends.Add(SquadSend.OfSupplyKinds(peer.Lookup, kinds, _generation));
         }
         return sends;
+    }
+
+    // 1.19.77: this machine's own row as the other seats are told about it. When nothing was received from anybody it is
+    // the capture row itself, byte for byte. Otherwise it is a clone built by the same two steps the display path uses for
+    // this row - the merge of the cached description of it, then the packs a peer proved this seat received - so the wire
+    // carries exactly the figures this machine draws for itself, the store is never written, and no figure that came off
+    // the wire is added on top of a measurement.
+    private CombatPlayer ProjectOwn(CombatPlayer own, long received)
+    {
+        if (own == null || received <= 0) return own;
+        CombatPlayer projected = CombatMerge.Project(own);
+        if (projected == null) return own;
+        if (Cache.TryGet(own.Lookup, out SyncSnapshot selfRow))
+            CombatMerge.ApplyRemote(projected, selfRow, _primarySlot, _specialSlot, _classSlot, _meleeSlot, own.Lookup);
+        MedicalReceiptLedger.Project(projected.Impact, received);
+        return projected;
     }
 
     // Whether a peer in this state may be handed a row. Only a peer that proved it runs this build, or one the
@@ -547,6 +681,27 @@ internal sealed class SquadExchange
             if (Cache.TryGet(peer.Lookup, out SyncSnapshot fromPeer))
                 snapshot = CombatMerge.PreferClientOwned(snapshot, fromPeer);
             sends.Add(new SquadSend(SquadSendKind.Snapshot, target, snapshot, _generation));
+            // 1.19.78: the grouping this host formed for that player's confirmed marks, beside the row. Only a figure it
+            // really has goes out, the packet is addressed to one peer, and a client that cannot read the kind keeps the
+            // dash it printed before. Nothing is derived from the mark figures on the row.
+            //
+            // Two counters travel, and each fences one side. The envelope carries *that peer's* counter, not this
+            // machine's, exactly as the medical receipt's does: a grouping is minted for the expedition the receiver is
+            // in, so a peer whose counter this machine has never heard is sent no grouping at all - the envelope's run is
+            // the only one the receiver can judge, and guessing it is how a stale figure would enter. The body carries
+            // *this* machine's own run (`SenderRun`): when the host starts a new run of its own, the receiver's counter
+            // does not move, so the envelope alone could not tell a grouping of the previous host run from this one's.
+            uint targetRun = GenerationOf(target);
+            if (targetRun != 0U && ScanRoundEstimates.TryRounds(peer.Lookup, out long groupedRounds) && groupedRounds > 0
+                && groupedRounds <= ScanRoundEstimate.MaxRounds)
+            {
+                sends.Add(SquadSend.OfScanRoundEstimate(target, new ScanRoundEstimate
+                {
+                    Owner = peer.Lookup,
+                    Rounds = (uint)groupedRounds,
+                    SenderRun = _generation,
+                }, targetRun));
+            }
             // 1.19.34: the split of the row's own pack use, beside the row. 1.19.35: this is sent for *every* row the host forwards,
             // not only its own. The host counts each slotted player's packs itself - it is the machine that applies the give and the
             // heal to that player's receiver - so `TryCaptureSupplyKinds` answers for their rows as well, and a client that is not
@@ -607,6 +762,7 @@ internal sealed class SquadExchange
         Handshake.Heard(sender, now);
         if (!Handshake.AcceptsFrom(sender, generation, now, out bool recovered))
             return Refuse("hello", Handshake.DescribeStale(sender), sender, generation);
+        ConfirmSenderRun(sender);
         // 1.19.35: one place does the cleanup a restart needs, because three packets can consume that recovery and all three must
         // leave the cache in the same state (`ForgetRestartedRun`).
         if (recovered) ForgetRestartedRun(sender);
@@ -631,6 +787,11 @@ internal sealed class SquadExchange
         {
             Cache.Clear();
             _squadTotal = null; _squadTotalPartial = false;
+            // 1.19.78: the groupings this host sent described the marks it received in the run whose counter it just began
+            // again, so they go with that run. The receive door refuses a grouping naming the host's previous run anyway
+            // (`OnScanRoundEstimate`) - that is the fence that holds when the host merely advances without a recovery - and
+            // this is the same fact seen from the other side, so no figure outlives the run that grouped it.
+            ScanEstimates.Clear();
         }
         else
         {
@@ -645,6 +806,25 @@ internal sealed class SquadExchange
         Report("[DIAG] squad sync cache cleared before accepting run recovery: peer=" + sender
             + "; hostRestart=" + remoteHostRestarted.ToString().ToLowerInvariant() + "; affectedRow="
             + (remoteHostRestarted ? "all host snapshots" : "the restarted peer") + ".");
+    }
+
+    // 1.19.78: a peer's own run counter changed under this machine's eyes, so every grouping that sender formed in the run it
+    // 1.19.78: this sender has just been confirmed to be in a new run of its own, so every grouping it formed in another
+    // run goes now. The display cannot make that judgement by itself: a roster frame that cannot name the host resets the
+    // handshake to "unknown", and an unknown counter is deliberately not allowed to invalidate an accepted figure (the
+    // temporary-empty-roster rule) - so a stale row would come back the moment the counter was forgotten.
+    //
+    // The comparison is therefore against what each cached row remembers (`ScanRoundEstimateInbox.ForgetRunsExcept`), not
+    // against a counter read before the call: an unreadable frame can forget the counter *while* a stale row survives, and
+    // a guard built on "the counter changed" misses exactly that order. A row of the confirmed run itself, and a caller
+    // with no counter at all, both leave the box untouched.
+    //
+    // One place for the three packet kinds that carry a sender's counter (hello, row, split), so no path can adopt a new run
+    // while leaving another run's groupings standing.
+    private void ConfirmSenderRun(ulong sender)
+    {
+        uint confirmed = GenerationOf(sender);
+        if (confirmed != 0U) ScanEstimates.ForgetRunsExcept(sender, confirmed);
     }
 
     // A row from a peer. Who may speak for whom is decided from the roster and nothing else.
@@ -673,7 +853,14 @@ internal sealed class SquadExchange
         Handshake.Heard(sender, now);
         if (!Handshake.AcceptsFrom(sender, generation, now, out bool recovered))
             return Refuse("snapshot", Handshake.DescribeStale(sender), sender, generation);
-        if (!Cache.Store(snapshot.Owner, generation, snapshot, fromHost, recovered))
+        ConfirmSenderRun(sender);
+        // 1.19.78: a row a host relays for another player may not claim that player's measurement. The bit is cleared
+        // here, at the one door every received row passes through, so the only row that can say `ScanUsesMeasured` is the
+        // one the holder's own machine wrote - and a third machine that receives the relay a moment later sees a reported
+        // figure, which is exactly what it is.
+        SyncSnapshot received = snapshot;
+        if (received.Owner != sender) received.Set2(SyncFlags2.ScanUsesMeasured, false);
+        if (!Cache.Store(received.Owner, generation, received, fromHost, recovered))
             return Refuse("snapshot", "a row from an older run than the one already held for that player", sender, generation);
         // The total and its "covers only what this host could measure" bit always move together, so a share
         // divided by a partial denominator is printed as the estimate it is.
@@ -732,6 +919,7 @@ internal sealed class SquadExchange
         Handshake.Heard(sender, now);
         if (!Handshake.AcceptsFrom(sender, generation, now, out bool recovered))
             return Refuse("supply kinds", Handshake.DescribeStale(sender), sender, generation);
+        ConfirmSenderRun(sender);
         if (recovered) ForgetRestartedRun(sender);
         if (!Cache.StoreSupplyKinds(kinds.Owner, generation, kinds, recovered, fromOwner, fromHost))
             return Refuse("supply kinds", "a split from an older run than the one already held for that player", sender, generation);
@@ -740,6 +928,199 @@ internal sealed class SquadExchange
             : "the host's split for that player is cached; the player's own block replaces it when it arrives", sender, generation);
     }
 
+    // 1.19.77: the medical receipt a peer sent about this machine's own seat.
+    //
+    // It is the only packet of this build that says something about a row this machine owns but did not measure, and it
+    // is accepted from one sender and about one seat only: the peer has to be in this squad's roster, the receipt has to
+    // name this machine's own lookup (`Recipient`) and to name that same peer as the giver (`Giver`). A receipt for
+    // somebody else, or one peer speaking for another's application, is refused at the door, so no seat can ever be
+    // handed a count that belongs to a different player.
+    //
+    // The run, and the reason this packet is not read like the other three: the number in its envelope is *this
+    // machine's* run counter, echoed back by the peer that applied the pack, not the sender's own (`MedicalReceiptLedger`).
+    // The two machines count their own expeditions, so a sender's counter says nothing about this one, and the only run a
+    // receiving side can fence a message against is its own. Hence two refusals that no other kind has:
+    //
+    //   * the run it names must be this machine's current run, exactly. A receipt minted in the expedition that just
+    //     ended carries that run's counter and lands here after the counter has moved, which is the crossing this closes;
+    //   * the sender's own counter must already be one this machine has heard from its own packets. A receipt may not be
+    //     the packet that establishes (or repairs) a sender's run, so it cannot be used to talk this machine into
+    //     adopting a counter of somebody else's choosing - and a restarted sender's rows are cleaned up by the packet that
+    //     really does say so (a hello, a row or a split), never by this one.
+    //
+    // 1.19.79, the two roles this machine can hold, which the older notes ran together:
+    //
+    //   * AS A SENDER a host is a giver like any other: it announces what it applied to a *client's* seat, and that client
+    //     counts it (a row about this machine is merged with `own = true` and never takes supply figures from a received
+    //     snapshot, so the receipt is the only witness). A receipt is never addressed to a known host - the send gate in
+    //     `Tick` skips that seat.
+    //   * AS A RECEIVER a client takes the receipt whatever the squad's host answered (`1.19.77` refused it, assuming an
+    //     answering host describes this seat; it cannot). A HOST refuses a receipt about its own seat outright - the gate
+    //     below - because it counts those packs itself (`SupplyTracker.NoteRemotePack` -> … -> `Credit.Apply`).
+    //
+    // What is accepted is cached against that giver for this run: the highest count wins inside one run (a duplicate, a
+    // re-send and a reordered packet are the same message), and the entry this machine still holds from an earlier run of
+    // its own is replaced rather than merged. `Project` is the only reader.
+    internal SquadDecision OnMedicalReceipt(ulong sender, uint generation, in MedicalReceipt receipt, float now)
+    {
+        if (sender == 0UL || sender == _local)
+            return Refuse("medical receipt", "a receipt from nobody, or an echo of this machine's own packet", sender, generation);
+        if (!TryPeer(sender, out _))
+            return Refuse("medical receipt", "the sender is not in this squad's roster", sender, generation);
+        if (receipt.Recipient != _local)
+            return Refuse("medical receipt", "the receipt describes a seat other than this machine's own", sender, generation);
+        if (receipt.Giver != sender)
+            return Refuse("medical receipt", "the receipt names a giver other than the peer that sent it", sender, generation);
+        if (!receipt.IsUsable)
+            return Refuse("medical receipt", "the receipt names nobody or no pack", sender, generation);
+        // 1.19.79: no gate on the squad's host *answering*, and one new gate on this machine *being* that host.
+        //
+        // `1.19.77` refused every new receipt once the host answered, on the assumption that such a host describes this
+        // seat itself. That assumption was wrong for a CLIENT (a row about this machine is merged with `own = true`, which
+        // never takes supply figures from a received snapshot, and `OnSupplyKinds` refuses a split about this machine's
+        // own row), so a client now takes the receipt whatever the host answered.
+        //
+        // The HOST is the mirror case and keeps `1.19.78`'s answer: it already counts the packs another player applied to
+        // its own seat on its own evidence path (`SupplyTracker.NoteRemotePack` -> `MedicalPackEvidence.Settle` ->
+        // `Credit.Apply`, host-only, giver neither local nor bot), so an inbound receipt about its own seat could only
+        // repeat a pack it measured itself. It is refused at the door rather than accepted and ignored, so what this
+        // ledger holds is always a figure this machine could not measure.
+        if (_localIsMaster)
+            return Refuse("medical receipt", "this machine is the squad's host: it counts the packs applied to its own seat"
+                + " on its own evidence path, so a receipt for that seat could only repeat one of them", sender, generation);
+        if (Discovery.NoteInbound(sender))
+            Report("[DIAG] squad sync discovery: peer=" + sender + " proved it runs this build by sending this machine a medical receipt.");
+        Handshake.Heard(sender, now);
+        // The fence's receiving half, strict equality: this machine's own current run, nothing else.
+        if (generation != _generation)
+            return Refuse("medical receipt", "the receipt names run " + generation + " while this machine is in run "
+                + _generation + ", so it described an expedition that is not this one", sender, generation);
+        if (!Handshake.GenerationKnown(sender))
+            return Refuse("medical receipt", "this machine has not heard that peer's own run counter yet, and a receipt may not be the packet that establishes one", sender, generation);
+        // Within this machine's one run the ledger keeps the highest count it was told, so a packet that arrives twice,
+        // late or out of order adds nothing new.
+        if (!Receipts.NoteReceived(receipt, sender, _local, _generation))
+            return Refuse("medical receipt", "a receipt this machine already holds for this run", sender, generation);
+        return Accept("medical receipt", "the packs this peer applied to this machine's own seat are cached for run " + _generation
+            + "; they reach the row this machine draws for itself", sender, generation);
+    }
+
+    // 1.19.78: the host's grouping of one player's scan rounds.
+    //
+    // It comes from the host and only from the host. The identities are the same ones `OnSnapshot` uses: the sender must
+    // be on the roster, and only the machine this roster names as the host (or one whose own flag says it is) may
+    // describe *another* player. A non-host peer describing somebody else is refused, so a client can never seed a
+    // grouping for a third seat.
+    //
+    // The run it is fenced by is *this machine's* own, echoed back by the sender - `MedicalReceiptLedger`'s rule, for the
+    // same reason: the two machines count their own expeditions, so a sender's counter says nothing about this one, and
+    // the only run a receiving side can fence a message against is its own. Hence the two refusals no row-shaped packet
+    // needs: the run it names must be this machine's current one exactly, and the sender's own counter must already be
+    // one this machine has heard from that peer's own packets, because a grouping may not be the packet that establishes
+    // (or repairs) a counter of somebody else's choosing.
+    //
+    // Nothing here is a measurement and nothing here is compared with one: the figure lands in its own box
+    // (`ScanRoundEstimateInbox`) and the board only prints it where no measured count stands. A grouping is never derived
+    // from a mark total, and no matter what it says, `ScanUses`, `ScanFirstMarks` and `ScanMarks` stay exactly what they
+    // were - so a packet that never arrives costs the row the figure it printed before, not a wrong one.
+    internal SquadDecision OnScanRoundEstimate(ulong sender, uint generation, in ScanRoundEstimate estimate, float now)
+    {
+        if (sender == 0UL || sender == _local)
+            return Refuse("scan estimate", "a grouping from nobody, or an echo of this machine's own packet", sender, generation);
+        if (!TryPeer(sender, out SquadPeer peer))
+            return Refuse("scan estimate", "the sender is not in this squad's roster", sender, generation);
+        if (!estimate.IsUsable)
+            return Refuse("scan estimate", "the grouping names nobody or no round", sender, generation);
+        if (!TryPeer(estimate.Owner, out _))
+            return Refuse("scan estimate", "the grouping describes a player outside the current squad roster", sender, generation);
+        if (estimate.Owner == _local)
+            return Refuse("scan estimate", "the grouping describes this machine's own row, which this machine measures itself", sender, generation);
+        // Who may group somebody else's marks: the same two answers a row about another player already goes through - the
+        // roster's host, or a peer whose own master flag says so. A client describing a third seat is refused here.
+        bool fromHost = peer.IsMaster || (sender == _master && sender != _local);
+        if (!fromHost)
+            return Refuse("scan estimate", "a grouping about another player from a peer that is not the host", sender, generation);
+        if (_localIsMaster)
+            return Refuse("scan estimate", "this machine is the host, so it groups the marks it receives itself and takes no grouping from a peer", sender, generation);
+        if (Discovery.NoteInbound(sender))
+            Report("[DIAG] squad sync discovery: peer=" + sender + " proved it runs this build by sending this machine a scan-round grouping.");
+        Handshake.Heard(sender, now);
+        // The fence is *this machine's* own current run, strict equality - the medical receipt's rule, and for the same
+        // reason: the sender echoed back the counter it was handed, so a grouping minted in the expedition that just ended
+        // names a run this machine is no longer in.
+        //
+        // And a grouping can never move anybody's counter. The body does carry the sender's own run (`SenderRun`), but it is
+        // only ever *verified* against the baseline this machine already holds from that peer's own packets - it is never
+        // adopted as one - and `AcceptsFrom` is deliberately not asked here, so a grouping can neither establish, advance
+        // nor recover a sender's run. A restarted peer's rows are cleaned up by the packet that really says so (a hello, a
+        // row or a split), never by this one.
+        if (generation != _generation)
+            return Refuse("scan estimate", "the grouping names run " + generation + " while this machine is in run "
+                + _generation + ", so it described an expedition that is not this one", sender, generation);
+        if (!Handshake.GenerationKnown(sender))
+            return Refuse("scan estimate", "this machine has not heard that peer's own run counter yet, and a grouping may not be the packet that establishes one", sender, generation);
+        // The sender's own run, strictly: the body names the run of the host that grouped the marks, and this machine
+        // compares it with the counter its handshake already holds for that peer. It is a comparison and nothing else -
+        // no number is adopted here - so a grouping can neither establish, advance nor repair a sender's run.
+        //
+        // This is the half the envelope cannot supply. When the host begins a new run of its own, *this* machine's counter
+        // does not move, so an envelope-only fence would read a grouping minted in the host's previous run as this one's,
+        // and - being the larger of the two figures - it would stand in for what the new run has grouped so far.
+        if (estimate.SenderRun != GenerationOf(sender))
+            return Refuse("scan estimate", "the grouping names run " + estimate.SenderRun + " of this host while this machine already"
+                + " saw run " + GenerationOf(sender) + " from it, so it was grouped in an expedition of the host's that is not this one",
+                sender, generation);
+        // Inside one run of this host the highest figure wins, so a duplicate, a re-send and a reordered packet are the
+        // same message; a row this host grouped in another of its runs is replaced rather than merged, because that figure
+        // described marks of a run that is over.
+        if (!ScanEstimates.NoteReceived(estimate, sender, _local))
+            return Refuse("scan estimate", "a grouping this machine already holds at least as large, from this host, for this run", sender, generation);
+        return Accept("scan estimate", "the rounds this host grouped for owner=" + estimate.Owner + " are cached for display only;"
+            + " no counter, no mark figure and no score reads them", sender, generation);
+    }
+
+    // 1.19.77: one native application this machine bracketed, handed the receivers it proved. `SupplyTracker.EndApply`
+    // calls this with the players its own hooks resolved, so the rule and the game's facts are one function each.
+    //
+    // The counter each count is accrued against is this exchange's own record of *that receiving seat's* run
+    // (`Handshake.GenerationOf`), which is the number the receipt sent to it will name. Answering `0` - a seat whose own
+    // packets have not been heard yet - still counts the pack, and `TryOutbound` will not spend it until the seat's
+    // counter is known.
+    internal int NoteApplied(in PackApplyResult result, Func<ulong, MedicalReceiptTarget> target)
+    {
+        // 1.19.79: only this machine's own player may be named as the giver. `ApplyPackBot` runs the same native bracket
+        // with the bot as the application's owner, so without this gate this machine would mint receipts saying *this
+        // player* applied packs the game applied through a bot - a number nobody can check and nobody owns. A bracket
+        // whose owner cannot be read (0) is equally not this player's.
+        if (_local == 0UL || result.Owner != _local) return 0;
+        return Receipts.NoteApplied(result, target, GenerationOf);
+    }
+
+    // For the headless suite and the diagnostic lines: the receipt ledger itself and the two figures it answers with.
+    public MedicalReceiptLedger ReceiptLedger => Receipts;
+
+    // For the headless suite and the display path: the rounds a host grouped for other players, as this machine was told
+    // them. Display input only - no counter, mark figure, score or capture row reads it.
+    public ScanRoundEstimateInbox ScanEstimateInbox => ScanEstimates;
+
+    // What the settlement board asks for one row: the rounds the squad's *current* host grouped for that player, or 0
+    // when it grouped nothing, when this machine was told nothing, or when the only grouping it holds was formed by an
+    // authority the roster no longer names.
+    //
+    // The authority is supplied here rather than by the caller, so no display path can ask the box about a host the
+    // roster has already replaced. One case needs the box itself: a roster read that cannot name the host - the frames in
+    // which the game's own slot list is unreadable, and in which the master therefore travels through the placeholder -
+    // is not a change of hands, and the figure this machine already accepted was formed by the authority it holds. So the
+    // placeholder asks the box for that authority instead of answering the dash, and the panel keeps the figure it had
+    // rather than dropping it for as long as the slot list stays unreadable. A real change of host empties the box, so
+    // this fallback can only ever name the authority that was already accepted.
+    internal long ReceivedScanRounds(ImpactCounters counters, ulong owner)
+    {
+        ulong authority = _master;
+        if (authority == PlaceholderAuthority) authority = ScanEstimates.Authority();
+        return ScanEstimates.Display(counters, owner, authority, GenerationOf(authority));
+    }
+    public long ReceivedReceipts => Receipts.Received();
     internal void OnPeerIncompatible(ulong sender)
     {
         if (sender == 0UL) return;
@@ -747,7 +1128,6 @@ internal sealed class SquadExchange
         Report("[DIAG] squad sync discovery: peer=" + sender + " speaks another protocol version, so nothing further is"
             + " sent to it - not a hello and not a row - until it comes back speaking this build's protocol.");
     }
-
     private SquadDecision Accept(string what, string reason, ulong sender, uint generation)
         => Publish(what, new SquadDecision(true, reason, sender, generation, _generation));
 
@@ -811,6 +1191,19 @@ internal sealed class SquadExchange
             if (Contains(rows, owner)) continue;
             rows.Add(new CombatPlayer(owner) { DisplaySlot = int.MaxValue, Name = string.Empty, StatisticsAvailable = true });
         }
+
+        // 1.19.77: the medical packs a peer applied to this machine's own seat. They reach the row this machine draws
+        // for itself and nothing else - `MedicalReceiptLedger.Project` writes the row *clone*, never the capture store,
+        // and the row grows by the same amount in its total and in its medical part, so the split still describes the
+        // total it is printed beside.
+        //
+        // 1.19.79: only a CLIENT adds that count, and the authority does not - the same rule as the send path above, for
+        // the same reason. A host has already measured the packs another player applied to its own seat on its own
+        // evidence path (`SupplyTracker.NoteRemotePack` -> `MedicalPackEvidence.Settle` -> `Credit.Apply`, host-only, giver
+        // neither local nor bot), so stacking the receipt there would make one application read as two. What 1.19.79
+        // changes for the receipt is who may SEND and when it is TAKEN - a host is now a giver like any other, and a
+        // receipt arrives whether the squad's host answered - not whose row may count it.
+        long received = localIsAuthority ? 0 : Receipts.Received();
         foreach (CombatPlayer row in rows)
         {
             if (Cache.TryGet(row.Lookup, out SyncSnapshot snapshot))
@@ -821,6 +1214,8 @@ internal sealed class SquadExchange
             // block describes the *run* that row came from, so a split left over from the previous expedition cannot attach its
             // kinds to a new row that happens to hold the same total/ammo pair (review C4).
             Cache.TryApplySupplyKinds(row.Lookup, row.Impact, row.Lookup == self);
+            // 1.19.77: and this machine's own row also carries what a peer proved it applied to this seat.
+            if (received > 0 && row.Lookup == self) MedicalReceiptLedger.Project(row.Impact, received);
         }
         return rows;
     }

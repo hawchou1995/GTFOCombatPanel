@@ -43,9 +43,33 @@ internal static class SupplyGiverScenarios
             AGroupApplicationIsOneItemAndOnePackPerReceiver();
             AnEmptyApplicationIsNoPack();
             AHealWithoutAnApplicationIsNeverAPack();
+            ARemoteHealthPackIsCreditedWhenOneReceiverIsTheOnlyCandidate();
+            ATwoReceiverChargeIsUnknownNotAnAoe();
+            APackWithoutAFurtherCallbackStillSettles();
+            AHealThatNeverFindsItsChargeIsNeverPaid();
+            ASyringeWhosePatientWaitsIsNotPaidByANewPack();
+            AHealBeforeTheFirstBaselineIsNeverPaidByIt();
+            ABreakDropsWhatWaitedForTheOldItem();
+            TwoAdjacentPacksDoNotShareCallbacks();
+            AClosedChargeAndAnUnwritableRowWriteNothing();
             DisinfectionIsExcludedFromThePackCount();
             AnApplicationThatThrewIsNoPack();
             NativeUnitsFollowTheSlotCap();
+            // 1.19.74: a zero this machine counted is a counted zero, and only then. The rule, the display it feeds and
+            // the ledger facts it reads are exercised apart from the game; the roster read is asserted as source shape.
+            MedicalCoverageScenarios.Run(Check);
+            // 1.19.76: what one pack's plan is worth in the receiver's own units, and what is *not* a supply use at
+            // all. The rules are driven here; the wiring that reaches them is asserted as source shape inside the
+            // same scenario and, positively, on the built DLL by `DisinfectionWiringScenarios` below.
+            SupplyEfficiencyScenarios.Run(Check);
+            // 1.19.76 closure: the disinfection give's own bracket - a begin whose read threw publishes nothing and
+            // leaves the same receiver's later medical measured, and a nested give restores exactly the outer one.
+            DisinfectionBracketScenarios.Run(Check);
+            // 1.19.76: the POSITIVE constraint on the shipped build. It reads the candidate DLL (`PANEL_DLL`) and
+            // whitelists every call in EndDisinfection/BeginDisinfection and in the two installed slots, so the
+            // deleted sample cannot be written back by any call - not merely by one banned name - and the heal's
+            // guard still stands in front of the average.
+            DisinfectionWiringScenarios.Run(Check);
             TheApplicationBracketIsWiredIntoTheTracker();
             TheHealthKindRuleIsWiredIntoTheTracker();
             // The registration itself: the pack bracket's finalizer has to reach Harmony's *finalizer* slot, not
@@ -373,6 +397,12 @@ internal static class SupplyGiverScenarios
         string confirmed = CombatStrings.SupplyCell("50.0%", 1, 1, 0, 0, false, true);
         Check(confirmed.EndsWith("0 / 0", StringComparison.Ordinal),
             "and a row whose medical packs this machine confirmed prints the counted zero: " + confirmed);
+        Check(CombatStrings.SupplyCell("80.9%", 95, 81, 14, 0, true, false) == "80.9% / 81 / 14 / " + CombatStrings.Unknown,
+            "a balanced ammo/tool split cannot prove zero medical receipts");
+        Check(CombatStrings.SupplyCell("80.9%", 95, 81, 14, 0, true, true) == "80.9% / 81 / 14 / 0",
+            "an explicitly confirmed zero remains zero with a complete split");
+        Check(CombatStrings.SupplyCell("80.9%", 103, 81, 14, 8, true, false) == "80.9% / 81 / 14 / 8",
+            "a positive medical receipt count from a coherent split remains visible without the local confirmation flag");
     }
 
     // The review's case: a client whose own pack healed a remote teammate. `ShouldTrack` is `isInSlot && (isMaster ||
@@ -518,6 +548,420 @@ internal static class SupplyGiverScenarios
             "a heal without a receiver, without an amount or with a zero amount proves nothing");
     }
 
+    // 1.19.73: the recorded Survival host. A teammate who runs no copy of this mod opens their health pack on their
+    // own machine, so this machine never brackets it - and until this release that teammate's settlement cell printed
+    // `?` beside a row of heals that were all measured. One more heal rule cannot answer it: `ReceiveAddHealth` is the
+    // channel a syringe another mod applies to a teammate travels on too (`SyringeForTeammates`' `AddHealth(...,
+    // local)`), which is exactly why the first attempt at this release was rejected for inferring the pack from the
+    // heal. The credential is the charge that really left the pack in that player's own (synced) resource-pack slot -
+    // the item, its `m_packType`, and `ResourcePackAmmo.BulletsInPack`.
+    //
+    // The second review of this release added two conditions the first cut did not model, and the cases below are built
+    // around them:
+    //   1. a charge and a heal are not a pair across a break. Changing the item, changing its kind, a refill, a sample
+    //      this machine could not read and a drop no reading explains all sever the pairing, so a syringe's patient
+    //      from a tool-pack slot can never be paid out of the health pack opened next.
+    //   2. one charge and two giver-sourced heals is not an AOE pack - it can be a pack for B and a syringe for A - so
+    //      the receiver is decided when the charge's candidate set closes, and only a set with exactly one distinct
+    //      player is written. Two or more is dropped. The close is the shipped flush (`Settle`), which production calls
+    //      every frame, so a case with no further callback at all still settles.
+    //
+    // These cases drive the shipped ledger and the shipped write (`MedicalPackEvidence` -> `MedicalPackCredit.Apply`
+    // -> `CreditSelfSupply`), not a copy of a rule: what is asserted here is the code the game runs.
+    private static void ARemoteHealthPackIsCreditedWhenOneReceiverIsTheOnlyCandidate()
+    {
+        var rows = new Dictionary<ulong, (ImpactCounters Row, bool InSlot)>();
+        var openerRow = new ImpactCounters();
+        var receiverRow = new ImpactCounters();
+        rows[Mate] = (openerRow, true);
+        rows[Client] = (receiverRow, true);
+        var evidence = new MedicalPackEvidence(new MedicalPackCredit(), RowsOf(rows));
+
+        Check(evidence.Observe(Mate, Pack(1, 7u, 4, ResourcePackType.Health), 10.0) == PackReadingEvent.Baseline,
+            "the first reading of a teammate's pack is only the baseline: a pack that was already open before this machine looked is never invented");
+        Check(openerRow.SelfSupplyUses == 0 && !openerRow.SelfMedicalKnown, "and the baseline writes no pack to any row");
+        Check(evidence.Observe(Mate, Pack(1, 7u, 3, ResourcePackType.Health), 20.0) == PackReadingEvent.SpentHealthPack,
+            "one charge that really left an item this machine identified as a health pack is the credential");
+        Check(receiverRow.SelfSupplyUses == 0,
+            "and a credential is still not a pack: the charge only opens a candidate set, and nothing is written yet");
+        Check(evidence.NoteHeal(Mate, Client, 20.05), "the heal that charge produced is taken by that set");
+        Check(evidence.NoteHeal(Mate, Client, 20.06) && evidence.Duplicates == 1,
+            "a repeated callback for the same receiver is one candidate, and the repetition is counted instead of being added");
+        Check(receiverRow.SelfSupplyUses == 0, "still nothing written: the set has not closed");
+        evidence.Settle(21.0);
+        Check(receiverRow.SelfSupplyUses == 0,
+            "a flush inside the pairing window decides nothing, because a second heal can still arrive and turn one candidate into a conflict");
+        evidence.Settle(22.5);
+        Check(receiverRow.SelfSupplyUses == 1 && receiverRow.SelfMedicalUses == 1 && receiverRow.SelfSupplyKindsKnown,
+            "the flush that closes the set credits its only candidate, so the receiving row holds one pack and its split adds up");
+        Check(openerRow.SelfSupplyUses == 0 && !openerRow.SelfMedicalKnown,
+            "and the player who opened the pack is credited no pack: consumption belongs to the receiver, never to the user");
+        Check(CombatStrings.SupplyCell("83.3%", receiverRow.SelfSupplyUses, receiverRow.SelfAmmoUses, receiverRow.SelfToolUses,
+                receiverRow.SelfMedicalUses, receiverRow.SelfSupplyKindsKnown)
+                .EndsWith(" / 0 / 0 / 1", StringComparison.Ordinal),
+            "which is the figure the settlement cell prints instead of the `?` this report is about");
+        Check(evidence.NoteHeal(Mate, Client, 23.0) && receiverRow.SelfMedicalUses == 1,
+            "a heal that arrives after the set closed is a new candidate, never a second pack for the closed one");
+        Check(evidence.Charges == 1 && evidence.Packs == 1 && evidence.Conflicts == 0,
+            "one charge, one closed set with one receiver and one written pack - the counters the diagnostics print say exactly that");
+    }
+    // The second condition of the review: one charge and two different healed players. It is not written to both of
+    // them (that would pay a syringe's patient out of somebody else's pack) and not guessed onto one of them.
+    private static void ATwoReceiverChargeIsUnknownNotAnAoe()
+    {
+        var rows = new Dictionary<ulong, (ImpactCounters Row, bool InSlot)>();
+        var first = new ImpactCounters();
+        var second = new ImpactCounters();
+        var user = new ImpactCounters();
+        rows[Host] = (first, true);
+        rows[Mate] = (second, true);
+        rows[Client] = (user, true);
+        var area = new MedicalPackEvidence(new MedicalPackCredit(), RowsOf(rows));
+        area.Observe(Client, Pack(9, 3u, 3, ResourcePackType.Health), 1.0);
+        Check(area.Observe(Client, Pack(9, 3u, 2, ResourcePackType.Health), 2.0) == PackReadingEvent.SpentHealthPack,
+            "one charge is one real consumption, whatever it later turns out to have healed");
+        area.NoteHeal(Client, Host, 2.01);
+        area.NoteHeal(Client, Mate, 2.02);
+        Check(first.SelfMedicalUses == 0 && second.SelfMedicalUses == 0,
+            "two giver-sourced heals inside one charge are two candidates, and neither row may be written before the set closes");
+        area.Settle(4.5);
+        Check(first.SelfMedicalUses == 0 && !first.SelfMedicalKnown && second.SelfMedicalUses == 0 && !second.SelfMedicalKnown,
+            "the set closed with two distinct players, so the charge is a pack that went to somebody this machine cannot name: it is a conflict and both rows stay unknown");
+        Check(user.SelfMedicalUses == 0, "and the player who opened it is still credited nothing");
+        Check(area.Conflicts == 1 && area.Packs == 0,
+            "the conflict is a number the diagnostic prints, not a silent loss, and no pack was written from it");
+        Check(area.NoteHeal(Client, Host, 4.6) && first.SelfMedicalUses == 0,
+            "a later heal does not revisit the dropped charge either: it becomes a new candidate and needs a charge of its own");
+        area.Settle(7.0);
+        Check(first.SelfMedicalUses == 0 && area.Unmatched == 1,
+            "with no charge of its own it expires, which is the missing-charge direction the diagnostic names `unmatched`");
+    }
+    // The review's third condition: no further callback at all. The flush is what settles it, and production runs that
+    // flush every frame from `PanelBehaviour.Update` (`SupplyTracker.SettleRemotePacks`), so the row is written without
+    // any later heal or pack event to trigger it.
+    private static void APackWithoutAFurtherCallbackStillSettles()
+    {
+        var rows = new Dictionary<ulong, (ImpactCounters Row, bool InSlot)>();
+        var lateRow = new ImpactCounters();
+        rows[Host] = (lateRow, true);
+        rows[Mate] = (new ImpactCounters(), true);
+        var order = new MedicalPackEvidence(new MedicalPackCredit(), RowsOf(rows));
+        order.Observe(Mate, Pack(21, 4u, 4, ResourcePackType.Health), 100.0);
+        Check(order.NoteHeal(Mate, Host, 100.1) && order.WaitingOnCharge(Mate, Host),
+            "a heal that arrives before its player's charge was observed is held, and named as waiting (the missing-charge direction)");
+        Check(lateRow.SelfMedicalUses == 0, "it credits nothing on arrival");
+        Check(order.Observe(Mate, Pack(21, 4u, 3, ResourcePackType.Health), 100.4) == PackReadingEvent.SpentHealthPack
+              && lateRow.SelfMedicalUses == 0,
+            "the charge that arrives after it is a real credential and takes the waiting heal as its candidate - and still writes nothing");
+        order.Settle(102.6);
+        Check(lateRow.SelfMedicalUses == 1 && lateRow.SelfMedicalKnown,
+            "the flush closes the set with that one receiver after the last callback of the sequence, which is the case a rule that waits for another event would lose");
+        Check(order.NoteHeal(Mate, Host, 102.7) && lateRow.SelfMedicalUses == 1,
+            "and a heal that arrives after the set closed is not folded into it");
+        order.Settle(105.5);
+        Check(lateRow.SelfMedicalUses == 1 && order.Unmatched == 1,
+            "it expires on its own instead of being paid by the next pack, which is why a stale heal cannot inflate the figure");
+    }
+    private static void AHealThatNeverFindsItsChargeIsNeverPaid()
+    {
+        var rows = new Dictionary<ulong, (ImpactCounters Row, bool InSlot)>();
+        var staleRow = new ImpactCounters();
+        rows[Host] = (staleRow, true);
+        rows[Mate] = (new ImpactCounters(), true);
+        var expired = new MedicalPackEvidence(new MedicalPackCredit(), RowsOf(rows));
+        expired.Observe(Mate, Pack(33, 5u, 4, ResourcePackType.Health), 200.0);
+        expired.NoteHeal(Mate, Host, 200.1);
+        Check(expired.Observe(Mate, Pack(33, 5u, 3, ResourcePackType.Health), 210.0) == PackReadingEvent.SpentHealthPack,
+            "the charge is still a real consumption when it finally shows up");
+        expired.Settle(213.0);
+        Check(staleRow.SelfMedicalUses == 0 && expired.Charges == 1,
+            "a heal whose charge only shows up ten seconds later is never paid: the pair is per player and bounded, not a running total");
+        Check(expired.Unmatched == 1 && expired.Unpaired == 1,
+            "the heal expired (missing charge) and the charge closed with no candidate (missing heal); both are counted, and neither writes a row");
+    }
+    // The counterexample of the review, end to end: one player's resource-pack slot holds a tool pack, a syringe is
+    // given to A, the player then swaps to a health pack and opens it for B. A must not be paid out of B's charge.
+    //
+    // 1.19.73 fix (closure review): this case no longer even creates the wait. A heal is only held while this machine
+    // holds a readable HEALTH-pack baseline for that player, and a tool pack is not one - so the syringe's heal is
+    // refused on arrival (`NoteHeal` answers false, the caller prints no candidate line and keeps only the efficiency
+    // measurement) instead of being queued and then dropped by the swap. A's row is what the review cares about either
+    // way: it stays unknown, and the missing-charge counter is not charged for a wait that never existed.
+    private static void ASyringeWhosePatientWaitsIsNotPaidByANewPack()
+    {
+        var rows = new Dictionary<ulong, (ImpactCounters Row, bool InSlot)>();
+        var syringeRow = new ImpactCounters();
+        var packRow = new ImpactCounters();
+        var user = new ImpactCounters();
+        rows[Host] = (syringeRow, true);
+        rows[Mate] = (packRow, true);
+        rows[Client] = (user, true);
+        var churn = new MedicalPackEvidence(new MedicalPackCredit(), RowsOf(rows));
+        Check(churn.Observe(Client, Pack(70, 20u, 2, ResourcePackType.AmmoTool), 300.0) == PackReadingEvent.Baseline,
+            "the player's resource-pack slot holds a tool pack, and this machine takes its baseline");
+        Check(!churn.NoteHeal(Client, Host, 300.2) && !churn.WaitingOnCharge(Client, Host),
+            "the slot holds no health pack, so the syringe's heal is refused instead of held: there is no charge of this slot that could ever pay it");
+        Check(churn.Observe(Client, Pack(71, 21u, 3, ResourcePackType.Health), 301.0) == PackReadingEvent.Swapped,
+            "the player swapped to a health pack, which is a different item and therefore a break");
+        Check(!churn.WaitingOnCharge(Client, Host),
+            "the swap severs the pairing, and the refused heal was never in it: the syringe's patient is not a candidate of the new pack");
+        Check(churn.Observe(Client, Pack(71, 21u, 2, ResourcePackType.Health), 301.5) == PackReadingEvent.SpentHealthPack,
+            "the health pack's own charge is still a real credential");
+        Check(churn.NoteHeal(Client, Mate, 301.6), "and the pack's own heal is the only candidate of it");
+        churn.Settle(304.0);
+        Check(syringeRow.SelfMedicalUses == 0 && !syringeRow.SelfMedicalKnown,
+            "A, who was healed by the syringe, is credited no pack: that is the miscount this fix removes");
+        Check(packRow.SelfMedicalUses == 1 && packRow.SelfMedicalKnown,
+            "B, who really received the health pack, is credited one");
+        Check(user.SelfMedicalUses == 0, "and the player who opened the pack is credited nothing");
+        Check(churn.Packs == 1 && churn.Conflicts == 0 && churn.Breaks >= 1 && churn.Unmatched == 0,
+            "one pack written, no conflict, the swap still visible in the break counter - and nothing in the missing-charge counter, because no heal was ever queued to be dropped");
+    }
+    // The closure review's last reproducible gap, in the exact order it recorded: a read that fails, then a heal
+    // naming A, then the FIRST snapshot of a new medical pack, then one charge of that pack - with no heal for it, or
+    // with a heal for B only. A must not be paid out of it.
+    //
+    // Two holes were open and one rule closes both: `NoteHeal` held a heal with no baseline at all (or with another
+    // kind in the slot), and the first baseline kept whatever was waiting, so that pack's first drop turned A into a
+    // candidate of a pack A never received. A heal is now only held while this machine holds a readable HEALTH-pack
+    // baseline for that player, and the baseline drops anything that was somehow still waiting.
+    private static void AHealBeforeTheFirstBaselineIsNeverPaidByIt()
+    {
+        // (a) the failed read, then the heal, then the new pack's own first charge with no heal at all.
+        var rows = new Dictionary<ulong, (ImpactCounters Row, bool InSlot)>();
+        var syringeRow = new ImpactCounters();
+        var packRow = new ImpactCounters();
+        rows[Host] = (syringeRow, true);
+        rows[Mate] = (packRow, true);
+        var evidence = new MedicalPackEvidence(new MedicalPackCredit(), RowsOf(rows));
+        evidence.Unreadable(Client, 10.0);
+        Check(!evidence.NoteHeal(Client, Host, 10.1) && !evidence.WaitingOnCharge(Client, Host),
+            "a heal that arrives with no readable pack baseline for its giver is refused instead of queued, so there is nothing left for a later pack to pay");
+        Check(evidence.Observe(Client, Pack(200, 90u, 3, ResourcePackType.Health), 10.2) == PackReadingEvent.Baseline
+              && syringeRow.SelfMedicalUses == 0 && !syringeRow.SelfMedicalKnown,
+            "the new medical pack's first snapshot is only a baseline, and it inherits the refused heal: nothing is written");
+        Check(evidence.Observe(Client, Pack(200, 90u, 2, ResourcePackType.Health), 10.5) == PackReadingEvent.SpentHealthPack,
+            "the pack's first real charge is a credential like any other");
+        evidence.Settle(13.0);
+        Check(syringeRow.SelfMedicalUses == 0 && !syringeRow.SelfMedicalKnown,
+            "and it credits A nothing: the pack healed nobody this machine saw, so that row stays `?` instead of taking the syringe's patient");
+        Check(evidence.Packs == 0 && evidence.Unpaired == 1 && evidence.Unmatched == 0,
+            "one charge with no candidate is unpaired, and no heal was waiting, so the missing-charge counter is 0 - the refusal is a documented answer, not a silent drop");
+        Check(packRow.SelfMedicalUses == 0, "and the teammate whose row was never healed holds no pack either");
+
+        // (b) the same, with the new pack's real heal: exactly B is credited, so the refusal above did not disable the
+        // path or poison the pack that follows.
+        var live = new Dictionary<ulong, (ImpactCounters Row, bool InSlot)>();
+        var refusedRow = new ImpactCounters();
+        var healedRow = new ImpactCounters();
+        live[Host] = (refusedRow, true);
+        live[Mate] = (healedRow, true);
+        var recovered = new MedicalPackEvidence(new MedicalPackCredit(), RowsOf(live));
+        recovered.Unreadable(Client, 20.0);
+        Check(!recovered.NoteHeal(Client, Host, 20.1), "the heal without a baseline is refused here too");
+        Check(recovered.Observe(Client, Pack(201, 91u, 3, ResourcePackType.Health), 20.2) == PackReadingEvent.Baseline,
+            "the new medical pack is taken as the baseline");
+        recovered.Observe(Client, Pack(201, 91u, 2, ResourcePackType.Health), 20.5);
+        Check(recovered.NoteHeal(Client, Mate, 20.6), "the pack's own heal is taken as the candidate of its charge");
+        recovered.Settle(23.0);
+        Check(healedRow.SelfMedicalUses == 1 && healedRow.SelfMedicalKnown,
+            "so B is credited the one pack that really reached them");
+        Check(refusedRow.SelfMedicalUses == 0 && !refusedRow.SelfMedicalKnown && recovered.Packs == 1,
+            "while A, whose heal was refused before any pack was readable, stays unknown: the review's sequence now ends without a fabricated pack");
+
+        // (c) no baseline at all, and a baseline that is not a health pack: neither may create a wait, and neither may
+        // hand its heal to the next pack this machine reads.
+        var bareRows = new Dictionary<ulong, (ImpactCounters Row, bool InSlot)>();
+        var bareRow = new ImpactCounters();
+        bareRows[Host] = (bareRow, true);
+        bareRows[Mate] = (new ImpactCounters(), true);
+        var bare = new MedicalPackEvidence(new MedicalPackCredit(), RowsOf(bareRows));
+        Check(!bare.NoteHeal(Client, Host, 30.0) && !bare.WaitingOnCharge(Client, Host),
+            "a giver this machine has never read a pack for has no charge to wait for, so the heal is refused");
+        Check(bare.Observe(Client, Pack(202, 92u, 2, ResourcePackType.AmmoWeapon), 30.1) == PackReadingEvent.Baseline,
+            "an ammo pack in that slot is a baseline of its own");
+        Check(!bare.NoteHeal(Client, Host, 30.2) && !bare.WaitingOnCharge(Client, Host),
+            "and it is not a health pack, so a heal from that player is refused instead of waiting for a health pack that is not in the slot");
+        Check(bare.Observe(Client, Pack(202, 92u, 1, ResourcePackType.AmmoWeapon), 30.5) == PackReadingEvent.SpentOtherPack,
+            "a charge of it is a real consumption of another kind");
+        bare.Settle(33.0);
+        Check(bareRow.SelfMedicalUses == 0 && !bareRow.SelfMedicalKnown && bare.Charges == 0 && bare.Packs == 0,
+            "and both refused heals stay out of the medical figure: a charge of another kind and a pack read later pay for neither of them");
+    }
+
+
+    // Every other way the pairing can end without a pack, each asserted with the heal it drops: a sample this machine
+    // could not read, the same failure reported by the production read path, a refill, the same item changing kind, and
+    // a drop no single application can explain.
+    private static void ABreakDropsWhatWaitedForTheOldItem()
+    {
+        var unreadableRows = new Dictionary<ulong, (ImpactCounters Row, bool InSlot)>();
+        var unreadableRow = new ImpactCounters();
+        unreadableRows[Host] = (unreadableRow, true);
+        unreadableRows[Mate] = (new ImpactCounters(), true);
+        var sample = new MedicalPackEvidence(new MedicalPackCredit(), RowsOf(unreadableRows));
+        sample.Observe(Mate, Pack(80, 30u, 3, ResourcePackType.Health), 400.0);
+        sample.NoteHeal(Mate, Host, 400.1);
+        Check(sample.Observe(Mate, new ResourcePackReading { Known = false }, 400.5) == PackReadingEvent.Unreadable,
+            "a slot this machine could not read proves nothing at all");
+        Check(!sample.WaitingOnCharge(Mate, Host),
+            "and it ends the pairing: the heal that waited for the old reading cannot be paid by whatever is read next");
+        Check(sample.Observe(Mate, Pack(80, 30u, 3, ResourcePackType.Health), 401.0) == PackReadingEvent.Baseline,
+            "the next readable sample is a baseline again, never a comparison across the gap");
+        sample.Observe(Mate, Pack(80, 30u, 2, ResourcePackType.Health), 401.5);
+        sample.Settle(404.0);
+        Check(unreadableRow.SelfMedicalUses == 0 && sample.Unmatched == 1,
+            "so the charge that follows heals nobody this machine saw, and the dropped wait is counted instead of paid");
+
+        var lookupRows = new Dictionary<ulong, (ImpactCounters Row, bool InSlot)>();
+        var lookupRow = new ImpactCounters();
+        lookupRows[Host] = (lookupRow, true);
+        lookupRows[Mate] = (new ImpactCounters(), true);
+        var failedRead = new MedicalPackEvidence(new MedicalPackCredit(), RowsOf(lookupRows));
+        failedRead.Observe(Mate, Pack(81, 31u, 3, ResourcePackType.Health), 500.0);
+        failedRead.NoteHeal(Mate, Host, 500.1);
+        failedRead.Unreadable(Mate, 500.5);
+        Check(!failedRead.WaitingOnCharge(Mate, Host),
+            "a read that failed outside a sample is reported to the ledger as a break, not as silence - this is the call the production read path makes when its backpack or pack-item hop fails");
+        failedRead.Observe(Mate, Pack(81, 31u, 3, ResourcePackType.Health), 500.9);
+        failedRead.Observe(Mate, Pack(81, 31u, 2, ResourcePackType.Health), 501.2);
+        failedRead.Settle(504.0);
+        Check(lookupRow.SelfMedicalUses == 0 && failedRead.Unmatched == 1,
+            "so the heal that waited on the unreadable pack is never paid by the next one");
+
+        var refillRows = new Dictionary<ulong, (ImpactCounters Row, bool InSlot)>();
+        var refillRow = new ImpactCounters();
+        refillRows[Host] = (refillRow, true);
+        refillRows[Mate] = (new ImpactCounters(), true);
+        var refill = new MedicalPackEvidence(new MedicalPackCredit(), RowsOf(refillRows));
+        refill.Observe(Mate, Pack(82, 32u, 3, ResourcePackType.Health), 600.0);
+        refill.NoteHeal(Mate, Host, 600.1);
+        Check(refill.Observe(Mate, Pack(82, 32u, 4, ResourcePackType.Health), 600.5) == PackReadingEvent.Refilled,
+            "a refilled pack is read as a new baseline, not as a negative charge");
+        Check(!refill.WaitingOnCharge(Mate, Host),
+            "and the refill drops the wait too: a heal before a restock is not evidence about the pack that arrived after it");
+        refill.Observe(Mate, Pack(82, 32u, 3, ResourcePackType.Health), 601.0);
+        refill.Settle(604.0);
+        Check(refillRow.SelfMedicalUses == 0 && refill.Unmatched == 1, "so nothing is paid out of the restocked item");
+
+        var kindRows = new Dictionary<ulong, (ImpactCounters Row, bool InSlot)>();
+        var kindRow = new ImpactCounters();
+        kindRows[Host] = (kindRow, true);
+        kindRows[Mate] = (new ImpactCounters(), true);
+        var retyped = new MedicalPackEvidence(new MedicalPackCredit(), RowsOf(kindRows));
+        retyped.Observe(Mate, Pack(83, 33u, 3, ResourcePackType.Health), 700.0);
+        retyped.NoteHeal(Mate, Host, 700.1);
+        Check(retyped.Observe(Mate, Pack(83, 33u, 3, ResourcePackType.AmmoTool), 700.5) == PackReadingEvent.Retyped,
+            "the same item holding another pack kind is a break like a replacement, not a quiet relabel");
+        Check(!retyped.WaitingOnCharge(Mate, Host) && kindRow.SelfMedicalUses == 0,
+            "so a heal that waited for a health pack cannot be paid once the slot names a tool pack");
+
+        var ambiguousRows = new Dictionary<ulong, (ImpactCounters Row, bool InSlot)>();
+        var ambiguousRow = new ImpactCounters();
+        ambiguousRows[Host] = (ambiguousRow, true);
+        ambiguousRows[Mate] = (new ImpactCounters(), true);
+        var ambiguous = new MedicalPackEvidence(new MedicalPackCredit(), RowsOf(ambiguousRows));
+        ambiguous.Observe(Mate, Pack(84, 34u, 20, ResourcePackType.Health), 800.0);
+        ambiguous.NoteHeal(Mate, Host, 800.1);
+        Check(ambiguous.Observe(Mate, Pack(84, 34u, 2, ResourcePackType.Health), 800.5) == PackReadingEvent.Ambiguous,
+            "a drop no single application explains is refused as a credential instead of being read as eighteen packs");
+        Check(!ambiguous.WaitingOnCharge(Mate, Host),
+            "and it severs the pairing, so the heal that waited is dropped rather than handed to the next explained charge");
+        ambiguous.Observe(Mate, Pack(84, 34u, 2, ResourcePackType.Health), 800.9);
+        ambiguous.Observe(Mate, Pack(84, 34u, 1, ResourcePackType.Health), 801.2);
+        ambiguous.Settle(804.0);
+        Check(ambiguousRow.SelfMedicalUses == 0 && ambiguous.Unmatched == 1,
+            "the explained charge that follows still pays nobody this machine saw");
+    }
+    // Two real packs, one after the other, must not share callbacks - and when the two cannot be told apart the answer
+    // stays unknown instead of being counted twice or split in half.
+    private static void TwoAdjacentPacksDoNotShareCallbacks()
+    {
+        var rows = new Dictionary<ulong, (ImpactCounters Row, bool InSlot)>();
+        var firstRow = new ImpactCounters();
+        var secondRow = new ImpactCounters();
+        rows[Host] = (firstRow, true);
+        rows[Mate] = (secondRow, true);
+        rows[Client] = (new ImpactCounters(), true);
+        var mixed = new MedicalPackEvidence(new MedicalPackCredit(), RowsOf(rows));
+        mixed.Observe(Client, Pack(100, 50u, 4, ResourcePackType.Health), 900.0);
+        mixed.Observe(Client, Pack(100, 50u, 3, ResourcePackType.Health), 900.5);
+        mixed.NoteHeal(Client, Host, 900.6);
+        Check(mixed.NoteHeal(Client, Mate, 900.7),
+            "a second, different receiver inside the same charge is taken as a candidate of it, not as a certainty");
+        mixed.Observe(Client, Pack(100, 50u, 2, ResourcePackType.Health), 901.0);
+        Check(firstRow.SelfMedicalUses == 0 && secondRow.SelfMedicalUses == 0,
+            "the next charge closes the first set as it stands: two candidates, so it is dropped instead of being split between them");
+        mixed.NoteHeal(Client, Mate, 901.1);
+        mixed.Settle(904.0);
+        Check(firstRow.SelfMedicalUses == 0 && !firstRow.SelfMedicalKnown,
+            "the first pack stays unknown - the two callbacks cannot be told apart, and the conservative side is `?`, not a guess");
+        Check(secondRow.SelfMedicalUses == 1 && secondRow.SelfMedicalKnown,
+            "while the second pack's own heal is its only candidate and is credited to that row");
+        Check(mixed.Conflicts == 1 && mixed.Packs == 1 && mixed.Charges == 2,
+            "two charges, one conflict, one written pack: no callback was counted twice and none was moved to the other row");
+
+        var told = new Dictionary<ulong, (ImpactCounters Row, bool InSlot)>();
+        var leftRow = new ImpactCounters();
+        var rightRow = new ImpactCounters();
+        told[Host] = (leftRow, true);
+        told[Mate] = (rightRow, true);
+        told[Client] = (new ImpactCounters(), true);
+        var apart = new MedicalPackEvidence(new MedicalPackCredit(), RowsOf(told));
+        apart.Observe(Client, Pack(101, 51u, 4, ResourcePackType.Health), 910.0);
+        apart.Observe(Client, Pack(101, 51u, 3, ResourcePackType.Health), 910.5);
+        apart.NoteHeal(Client, Host, 910.6);
+        apart.Observe(Client, Pack(101, 51u, 2, ResourcePackType.Health), 911.0);
+        apart.NoteHeal(Client, Mate, 911.1);
+        apart.Settle(914.0);
+        Check(leftRow.SelfMedicalUses == 1 && rightRow.SelfMedicalUses == 1 && apart.Conflicts == 0 && apart.Packs == 2,
+            "two adjacent packs that really do have one receiver each are two packs on two rows - the fix narrows the guess, it does not stop counting");
+    }
+    private static void AClosedChargeAndAnUnwritableRowWriteNothing()
+    {
+        var rows = new Dictionary<ulong, (ImpactCounters Row, bool InSlot)>();
+        var heldRow = new ImpactCounters();
+        rows[Host] = (heldRow, true);
+        rows[Mate] = (new ImpactCounters(), false);
+        var quiet = new MedicalPackEvidence(new MedicalPackCredit(), RowsOf(rows));
+        quiet.Observe(Mate, Pack(110, 60u, 3, ResourcePackType.Health), 1000.0);
+        quiet.Observe(Mate, Pack(110, 60u, 2, ResourcePackType.Health), 1000.5);
+        quiet.Settle(1003.0);
+        Check(quiet.Unpaired == 1 && quiet.Packs == 0 && heldRow.SelfMedicalUses == 0,
+            "a charge that healed nobody this machine saw is counted as unpaired and writes no row");
+
+        quiet.Observe(Mate, Pack(110, 60u, 3, ResourcePackType.Health), 1005.0);
+        quiet.Observe(Mate, Pack(110, 60u, 2, ResourcePackType.Health), 1005.5);
+        Check(quiet.NoteHeal(Mate, Mate, 1005.7), "a receiver who left their slot is still a candidate of the charge");
+        quiet.Settle(1008.0);
+        Check(quiet.Skipped == 1 && quiet.Packs == 0 && heldRow.SelfMedicalUses == 0,
+            "and the closed set is skipped and counted rather than written somewhere else");
+
+        quiet.Observe(Mate, Pack(110, 60u, 3, ResourcePackType.Health), 1010.0);
+        quiet.Observe(Mate, Pack(110, 60u, 2, ResourcePackType.Health), 1010.5);
+        quiet.NoteHeal(Mate, 0x999UL, 1010.7);
+        quiet.Settle(1013.5);
+        Check(quiet.Skipped == 2 && quiet.Packs == 0,
+            "a receiver this machine holds no row for is skipped the same way, so a figure that cannot be shown is a number in the diagnostic instead of a fabricated row");
+
+        var guards = new MedicalPackEvidence(new MedicalPackCredit(), RowsOf(rows));
+        Check(!guards.NoteHeal(0UL, Host, 1.0) && !guards.NoteHeal(Mate, 0UL, 1.0) && !guards.NoteHeal(Mate, Host, double.NaN),
+            "a heal with no giver, no receiver or no clock is not a candidate of anything");
+        Check(guards.Observe(0UL, Pack(1, 1u, 1, ResourcePackType.Health), 1.0) == PackReadingEvent.Unreadable
+              && guards.Observe(Mate, Pack(1, 1u, -1, ResourcePackType.Health), 1.0) == PackReadingEvent.Unreadable,
+            "and a sample nobody can attribute, or one with a negative charge count, is unreadable instead of being compared");
+        guards.Settle(double.NaN);
+        Check(guards.Packs == 0, "a flush with no clock writes nothing at all");
+    }
+
+    private static ResourcePackReading Pack(long item, uint itemId, int uses, int packType)
+        => new ResourcePackReading { Known = true, Item = item, ItemId = itemId, Uses = uses, PackType = packType };
+
+    private static Func<ulong, MedicalRowCandidate> RowsOf(Dictionary<ulong, (ImpactCounters Row, bool InSlot)> rows)
+        => lookup => rows.TryGetValue(lookup, out (ImpactCounters Row, bool InSlot) entry)
+            ? new MedicalRowCandidate { Known = true, InSlot = entry.InSlot, Row = entry.Row }
+            : default;
+
     private static void DisinfectionIsExcludedFromThePackCount()
     {
         var packs = new PackApplyLedger();
@@ -566,10 +1010,13 @@ internal static class SupplyGiverScenarios
             "the production write goes through the one credit rule the suite exercises, not a copy of it");
         Check(!tracker.Contains("PackUsers.TryGetValue(result.Owner") && tracker.Contains("private static MedicalRowCandidate CandidateFor(ulong lookup)"),
             "the pack's user is never credited: only the receivers' own rows are resolved, and a row this machine does not hold is skipped");
-        // The review's gate: the credit path must not ask whether this machine may *track* that player. On a client
-        // `ShouldTrack` is true for its own row only, which dropped a real application to a remote teammate.
+        // The review's gate, and its limit: the BRACKET's credit path must not ask whether this machine may *track*
+        // that player. On a client `ShouldTrack` is true for its own row only, which dropped a real application to a
+        // remote teammate. The 1.19.73 evidence path below is a different path with a different bound - it does ask
+        // it about the RECEIVER - because that path exists to fill a row this machine publishes, and the two are
+        // asserted apart so neither is read as the other.
         Check(!tracker.Contains("ShouldTrack(owner)"),
-            "the receiver row is not gated on ShouldTrack, so a client's application still reaches the teammate's own settlement row");
+            "the bracket's own receiver resolution is not gated on ShouldTrack, so a client's real application still reaches the teammate's settlement row");
         Check(tracker.Contains("return new MedicalRowCandidate { Known = row != null, InSlot = owner.IsInSlot, Row = row };"),
             "what is required of a receiver row is only that it exists and belongs to a slotted player");
         // An application whose user could not be read still returns its bracket, so the finalizer can pop it.
@@ -605,7 +1052,83 @@ internal static class SupplyGiverScenarios
         Check(tracker.Contains("Record(change.Giver, use, \"medical\");"),
             "the heal keeps its give/receive efficiency measurement, which is the semantic this release must not lose");
         Check(!tracker.Contains("RecordHealthConsumption"),
-            "and a giver-sourced heal is never turned into a pack of any kind by the tracker: `ReceiveAddHealth` is the channel medkits, syringes, disinfection and other mods' heals all travel on");
+            "and the unbounded `RecordHealthConsumption` form stays dead: `ReceiveAddHealth` on its own is not evidence of a pack");
+        // 1.19.73: the pack that was opened on another machine. The credential is that player's own pack charge, so
+        // the heal path has to hand the heal to the evidence ledger, the ledger has to pay through the one credit
+        // rule, and the charge has to be READ off the synced backpack instead of inferred from a heal. This is the
+        // path the recorded Survival host was missing.
+        string evidence = Code(File.ReadAllText(Path.Combine(root, "MedicalPackEvidence.cs")));
+        string hooks = Code(File.ReadAllText(Path.Combine(root, "SupplyPatches.cs")));
+        string plugin = Code(File.ReadAllText(Path.Combine(root, "Plugin.cs")));
+        string panel = Code(File.ReadAllText(Path.Combine(root, "PanelBehaviour.cs")));
+        Check(tracker.Contains("if (NoteRemotePack(change, use)) return;"),
+            "a heal this machine did not bracket is handed to the one evidence path, which answers whether it owns the heal");
+        Check(tracker.Contains("if (giver.IsLocal || (SNet.IsMaster && giver.IsBot)) return false;"),
+            "the pack this machine opened itself - its own seat, or a bot it simulates - is refused here: the native bracket is its count, and a second one would be a duplicate");
+        Check(tracker.Contains("if (Packs.Current != null) return false;"),
+            "and a heal that arrives inside a bracket of this machine is never credited beside that bracket");
+        Check(tracker.Contains("if (!CombatTracker.ShouldTrack(receiver)) return false;"),
+            "only a receiver row this machine publishes is written: the receiver's row, never the giver's");
+        Check(!tracker.Contains("ShouldTrack(owner)"),
+            "while the bracket's own credit path stays ungated on tracking, so a client's real application still reaches the teammate's row");
+        Check(tracker.Contains("ResourcePackFirstPerson pack = slot.Instance.TryCast<ResourcePackFirstPerson>();")
+              && tracker.Contains("if (pack == null) return false;"),
+            "the pack's kind is read off the game's own pack item, so another mod's item is unreadable instead of being counted");
+        Check(tracker.Contains("PackType = (int)pack.m_packType,") && tracker.Contains("Uses = charges.BulletsInPack,"),
+            "and the credential is the pair the game already keeps on that player's storage: the item's m_packType and the charges left in it");
+        Check(tracker.Contains("if (!Remote.NoteHeal(giver.Lookup, receiver.Lookup, Now()))")
+              && tracker.Contains("\"pack-remote-unheld\""),
+            "the heal is handed to the ledger the cases above drive, and a heal the ledger refuses prints the honest line (`pack-remote-unheld`) instead of a candidate one - and only handed either way: this callback writes no row");
+        Check(evidence.Contains("_credit.Apply(payload, _rows);") && evidence.Contains("PackId = --_serial,"),
+            "and the pack is written through `MedicalPackCredit.Apply` - the same function the native bracket pays through, not a parallel copy");
+        Check(evidence.Contains("if (!ResourcePackType.IsHealthPack(reading.PackType))"),
+            "only an identified health pack opens an application: an ammo pack or a tool refill is a real charge and no health pack");
+        Check(evidence.Contains("int spent = row.Uses - reading.Uses;") && evidence.Contains("if (spent > MaxChargesPerReading)"),
+            "the count comes from a drop of the charges on the same item, and an unexplained drop is refused instead of being read as many packs");
+        Check(!evidence.Contains("AddHealth") && !evidence.Contains("ReceiveAddHealth") && !evidence.Contains("health.Get("),
+            "and the rule never reads a heal amount as a pack: no heal callback or health packet is named in it at all");
+        // 1.19.73 fix, from the review of the first cut: a pairing may not cross a break, a charge with two receivers may
+        // not be written, and the close has to be executed on the frame even when no further callback arrives.
+        Check(tracker.Contains("Remote.Unreadable(owner.Lookup, Now());") && tracker.Contains("Remote.Unreadable(lookup, Now());")
+              && tracker.Contains("if (ownerLookup != 0UL) Remote.Unreadable(ownerLookup, Now());")
+              && tracker.Contains("catch (Exception) { }"),
+            "all three production read paths report a failed read to the ledger, including the one that threw (a hop that threw is a failed read, not stale state), so a pack this machine could not see severs the pairing instead of silently leaving it open");
+        Check(evidence.Contains("private void Break(Giver row)") && evidence.Contains("row.Waiting.Clear();"),
+            "and a break drops the heals that were waiting for the old item - the counterexample where a syringe's patient is paid by the next health pack");
+        // 1.19.73 fix (closure review): the three conditions the last reproducible gap needed - a wait requires a
+        // readable health pack, the first baseline inherits nothing, and the remote path is the host's alone.
+        Check(evidence.Contains("if (!row.Seen || !ResourcePackType.IsHealthPack(row.PackType)) return false;"),
+            "a heal is only ever held - as a candidate or as a wait - while this machine holds a readable health-pack baseline for that player: no baseline, another kind in the slot and a failed read all refuse it");
+        Check(evidence.Contains("private void Baseline(Giver row, ResourcePackReading reading, double now)"),
+            "and the first reading of an item is the baseline and drops whatever was still waiting, so a pack's first consumption can never inherit a heal seen before this machine read any pack at all");
+        Check(tracker.Contains("if (!SNet.IsMaster) return false;"),
+            "the remote evidence path is the host's own, so no client figure moves from 1.19.72 without being asked; the local bracket is untouched either way");
+        Check(evidence.Contains("if (row.Item != reading.Item || row.ItemId != reading.ItemId)")
+              && evidence.Contains("if (row.PackType != reading.PackType)")
+              && evidence.Contains("if (reading.Uses > row.Uses)"),
+            "a replaced item, a changed pack kind and a refill are breaks, not quiet baseline moves");
+        Check(evidence.Contains("if (candidates == 1) { Pay(window.Order[0]); return; }") && evidence.Contains("Conflicts++;"),
+            "a charge is written only when its candidate set closes with exactly one receiver, and two or more is a counted conflict instead of an AOE assumption");
+        Check(evidence.Contains("if (row.Open != null) Decide(row, row.Open);"),
+            "a new charge closes the previous set first, so two adjacent packs never share a callback");
+        Check(tracker.Contains("Remote.Settle(Now());") && tracker.Contains("internal static void SettleRemotePacks()")
+              && panel.Contains("SupplyTracker.SettleRemotePacks();"),
+            "and the close is a real call on the frame: `PanelBehaviour.Update` flushes the ledger, so a sequence with no further callback still settles");
+        Check(panel.IndexOf("SupplyTracker.SettleRemotePacks();", StringComparison.Ordinal)
+              == panel.LastIndexOf("SupplyTracker.SettleRemotePacks();", StringComparison.Ordinal),
+            "and it flushes once per frame: a second call with the same clock settles nothing, and the reset in that same frame empties the ledger the second call would have read");
+        Check(tracker.Contains("\"pack-remote-credited\"") && tracker.Contains("\"pack-remote-conflict\"")
+              && tracker.Contains("\"pack-remote-unmatched\"") && tracker.Contains("\"pack-remote-unpaired\"")
+              && tracker.Contains("\"pack-remote-skipped\""),
+            "the diagnostics distinguish a written pack, a conflict, a missing charge, a charge that healed nobody and a row this machine cannot write");
+        Check(hooks.Contains("AccessTools.Method(typeof(PlayerBackpackManager), \"ReceiveAmmoSync\")"),
+            "the charge edge is the game's own ammo storage sync, resolved by name so an interop drift is one diagnostic line");
+        Check(hooks.Contains("harmony.Patch(target, postfix: new HarmonyMethod("),
+            "and it is registered in the NAMED postfix slot - the shape whose positional form once put the pack bracket's finalizer into ApplyTranspilers");
+        Check(hooks.Contains("SupplyTracker.ObserveResourcePack(data.PlayerLookup)"),
+            "the sync hands exactly the player it names to the production reading");
+        Check(plugin.Contains("PackChargePatches.Install(harmony);"),
+            "and the plugin installs it after `PatchAll`, so a missing target degrades into a diagnostic instead of a failed load");
     }
 
     private static string Code(string text)

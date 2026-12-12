@@ -287,6 +287,11 @@ internal static partial class Program
             && ownerLines[0].Contains("measured=2 (owner-reported)"),
             "the line survives the owner's figure arriving and states both: estimate=3 vs owner-reported=2: "
             + string.Join(" | ", ownerLines));
+        comparedRow.Counters.ScanEstimated = true;
+        List<string> estimatedLines = ScanRoundComparison.Lines(compared, 3, true);
+        Check(estimatedLines.Count == 1 && estimatedLines[0].Contains("measured=— (unknown); rowEstimate=2"),
+            "a row marked approximate is not logged as measured, even at the same count");
+        comparedRow.Counters.ScanEstimated = false;
         // A counted zero is the same case, one number lower.
         comparedRow.Counters.ScanUses = 0; comparedRow.Counters.ScanUsesKnown = true;
         Check(ScanRoundEstimates.Display(comparedRow.Counters, 55, true) == 0,
@@ -328,8 +333,15 @@ internal static partial class Program
         Check(saver.IndexOf("ScanRoundComparison.Lines(", StringComparison.Ordinal) < saver.IndexOf("if (newScreen)", StringComparison.Ordinal)
             && saver.Contains("string json = ResultsLog.Build(succeeded, writtenAt, PluginInfo.Version, board, report, metadata, run);"),
             "and the log loop still sits before the write and cannot change what that write contains");
-        Check(!sync.Contains("ScanRound") && !mergeSource.Contains("ScanRound") && !settlement.Contains("ScanRound"),
-            "no snapshot, no merge and no settlement cache rule mentions the estimate: it never travels");
+        // 1.19.78: the host's grouping now travels, in a packet of its own kind and its own body. What must still never
+        // happen is the figure becoming a counter: `SyncSnapshot` gains no member, no merge rule and no settlement cache
+        // rule mentions it, and it reaches no `ScanUses`/`ScanFirstMarks`/`ScanMarks`.
+        Check(!sync.Contains("ScanRoundsEstimated") && !mergeSource.Contains("ScanRound") && !settlement.Contains("ScanRound"),
+            "no snapshot member, no merge rule and no settlement cache rule mentions the grouping: it reaches the board through the display input and never through a counter");
+        Check(sync.Contains("public const ushort KindScanRoundEstimate = 5;")
+            && sync.Contains("public static byte[] EncodeScanRoundEstimate(in ScanRoundEstimate estimate)")
+            && estimates.Contains("public struct ScanRoundEstimate"),
+            "the grouping travels as its own packet kind and its own body, so no row of this build changes length or meaning");
         Check(tracker.Contains("ScanRoundEstimates.Reset(); ScanRoundComparison.Reset();"),
             "a new expedition clears both the estimate and its comparison latch");
         // 1.19.62 (unreleased): the display wiring itself - the host role the board reads, the count slot the figure
@@ -337,16 +349,16 @@ internal static partial class Program
         string display = File.ReadAllText(Path.Combine(root, "ResultsDisplay.cs"));
         string board = File.ReadAllText(Path.Combine(root, "ImpactBoard.cs"));
         string strings = File.ReadAllText(Path.Combine(root, "Localization.cs"));
-        Check(display.Contains("ScanRoundEstimates.Display(player.Impact, player.Lookup, HostProven())")
+        Check(display.Contains("ScanRoundEstimates.Display(player.Impact, player.Lookup, hostRole)")
             && display.Contains("private static bool HostProven() => _roleReadable && Role() == ResultPageRole.Host;"),
             "the board asks the ledger with the role this file already reads once, and an unreadable role is never a host");
         Check(board.Contains("private static string ScanCell(ImpactCounters counters, ImpactEntry entry)")
-            && board.Contains("CombatStrings.ToolScan(false, Count(entry.Input.ScanRoundsEstimated),")
+            && board.Contains("CombatStrings.ToolScan(entry.Input.ScanRoundsEstimatedSecondHand, Count(entry.Input.ScanRoundsEstimated),")
             && !board.Contains("RoundsEstimate("),
-            "the estimate reaches that same slot as a plain count, and no second 轮次 segment is appended to the cell");
-        // The strings file keeps the estimate marker of every other row untouched: only the fallback branch above
-        // passes `estimated: false`, so `ToolScan` still leads with `~` for the rows it always did. 1.19.64 removed
-        // the equality test that used to shorten the cell, so the three clauses are now unconditional.
+            "the estimate reaches that same slot as a count, marked when it came off the wire, and no second 轮次 segment is appended to the cell");
+        // The strings file keeps the estimate marker of every other row untouched, and the count slot's own branch now
+        // passes the marker only for a grouping that came off the wire: the host's own board still prints its grouping
+        // bare, as the figure its own ledger formed, and 1.19.64's three unconditional clauses are unchanged.
         Check(strings.Contains("(estimated ? \"~\" : string.Empty) + Compound(")
             && !strings.Contains("SameMarkCount") && !strings.Contains("轮次") && !strings.Contains("估算")
             && !strings.Contains("rounds ~"),

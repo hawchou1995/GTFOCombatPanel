@@ -23,6 +23,9 @@
     <Compile Include="..\..\ToolImpactLedger.cs" Link="ToolImpactLedger.cs" />
     <Compile Include="..\..\ExpeditionMetadata.cs" Link="ExpeditionMetadata.cs" />
     <Compile Include="..\..\RundownKeyResolver.cs" Link="RundownKeyResolver.cs" />
+    <!-- 1.19.77: the medical receipt rule (outbound per application, inbound per giver, the one projection) is plain
+         numbers, so it is linked here and driven as the shipped code. -->
+    <Compile Include="..\..\MedicalReceipts.cs" Link="MedicalReceipts.cs" />
     <Compile Include="..\..\FriendlyFireAttributionLedger.cs" Link="FriendlyFireAttributionLedger.cs" />
     <Compile Include="..\..\SupplyUse.cs" Link="SupplyUse.cs" />
     <Compile Include="..\..\PackApplication.cs" Link="PackApplication.cs" />

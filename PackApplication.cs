@@ -25,6 +25,9 @@ public struct PackApplyResult
     public int Duplicates;
     // Gives that named a giver other than this application's user. Rejected, never credited.
     public int Mismatches;
+    // Gives inside this application that named no receiver, or an amount that could not be read. They are gives the
+    // pack's count does not hold, so the application is not a proven pack either (`MedicalCoverage.UnobservedGives`).
+    public int Unobserved;
     public double IntendedRel;
     // The application's serial, so a credit rule can refuse to hand one pack out twice.
     public long PackId;
@@ -49,6 +52,9 @@ public sealed class PackBracket
     // Gives inside this bracket whose named giver was somebody other than the bracket's user. They are not
     // evidence for this pack and are excluded from `Gives`/`Order`.
     public int Mismatches;
+    // Gives inside this bracket that could not be read at all: no receiver, an amount that is not a finite
+    // non-negative fraction. Kept apart from `Gives` because they are neither this pack's health nor nothing.
+    public int Unobserved;
     public double IntendedRel;
     public int Depth;
     public long Id;
@@ -74,7 +80,7 @@ public sealed class PackApplyLedger
 
     private sealed class Tally
     {
-        public long Packs, EmptyBrackets, InvalidBrackets, Gives, Duplicates;
+        public long Packs, EmptyBrackets, UnreadableBrackets, InterruptedBrackets, Gives, Duplicates;
     }
 
     private readonly List<PackBracket> _open = new List<PackBracket>();
@@ -83,6 +89,7 @@ public sealed class PackApplyLedger
     private long _unbracketed;
     private long _excluded;
     private long _mismatchedGivers;
+    private long _unobservedGives;
     private long _brackets;
     private long _nextId;
 
@@ -109,6 +116,19 @@ public sealed class PackApplyLedger
     public long EmptyBrackets { get { long total = 0; foreach (Tally tally in _byOwner.Values) total += tally.EmptyBrackets; return total; } }
     public long Gives { get { long total = 0; foreach (Tally tally in _byOwner.Values) total += tally.Gives; return total; } }
     public long Duplicates { get { long total = 0; foreach (Tally tally in _byOwner.Values) total += tally.Duplicates; return total; } }
+    // 1.19.74: applications whose user could not be read. Their gives were still deduplicated and still not called
+    // packs, but the pack itself was credited to no row - which is why a run holding one can no longer claim that a
+    // row's zero is a *counted* zero (`MedicalCoverage`).
+    public long UnownedBrackets { get { long total = 0; foreach (Tally tally in _byOwner.Values) total += tally.UnreadableBrackets; return total; } }
+    // 1.19.74 fix: applications whose native call threw before it completed. The bracket saw the application, the
+    // pack was not counted and no row was written, so the run cannot tell a consumed pack from one that never
+    // happened either - the same refusal as an unowned one, counted apart so the log can name which it was.
+    public long InterruptedBrackets { get { long total = 0; foreach (Tally tally in _byOwner.Values) total += tally.InterruptedBrackets; return total; } }
+    public long InvalidBrackets { get { return UnownedBrackets + InterruptedBrackets; } }
+    // 1.19.74 fix: gives inside an open bracket that named no receiver, carried an amount that is not a finite
+    // non-negative fraction, or threw while the hook was reading them. None of them can be told apart from a pack
+    // that really healed somebody, so each one refuses the column instead of being silently dropped.
+    public long UnobservedGives { get { return _unobservedGives; } }
 
     public long PacksFor(ulong owner) { return _byOwner.TryGetValue(owner, out Tally tally) ? tally.Packs : 0; }
     public long GivesFor(ulong owner) { return _byOwner.TryGetValue(owner, out Tally tally) ? tally.Gives : 0; }
@@ -117,7 +137,7 @@ public sealed class PackApplyLedger
     {
         _open.Clear();
         _byOwner.Clear();
-        _unbracketed = _excluded = _mismatchedGivers = _brackets = 0;
+        _unbracketed = _excluded = _mismatchedGivers = _unobservedGives = _brackets = 0;
     }
 
     // The bracket opens before the native application runs. An owner nobody could read is a bracket this
@@ -142,6 +162,10 @@ public sealed class PackApplyLedger
         if (bracket == null) return false;
         if (receiver == 0UL || !double.IsFinite(amountRel) || amountRel < 0)
         {
+            // A give the hook could not read is not nothing: inside a bracket it is one more heal this machine saw
+            // and cannot account for, so it is counted where the coverage rule can refuse on it.
+            bracket.Unobserved++;
+            _unobservedGives++;
             return false;
         }
         if (!giverAgrees)
@@ -170,6 +194,10 @@ public sealed class PackApplyLedger
         return true;
     }
 
+    // A give whose receiver or amount this machine could not read while a bracket was open. Counted apart from the
+    // bracket's own `Unobserved` only for the caller that cannot reach the bracket.
+    public void NoteUnobservedGive() { _unobservedGives++; }
+
     // Disinfection, injection and every other non-health give that travels the same slot. Inside a bracket it
     // must not extend the bracket's receiver set, so it is handed here instead and counted apart.
     public void NoteExcludedGive(ulong receiver, double amountRel)
@@ -177,7 +205,6 @@ public sealed class PackApplyLedger
         if (receiver == 0UL) return;
         _excluded++;
     }
-
     // A give inside the bracket that named somebody other than the pack's owner is rejected at `NoteGive`; this
     // counter is kept for callers that only observe the fact (nothing is credited either way).
     public void NoteGiverMismatch() { _mismatchedGivers++; }
@@ -195,14 +222,18 @@ public sealed class PackApplyLedger
             Gives = bracket.Gives,
             Duplicates = bracket.Duplicates,
             Mismatches = bracket.Mismatches,
+            Unobserved = bracket.Unobserved,
             IntendedRel = bracket.IntendedRel,
             PackId = bracket.Id,
             Receivers = bracket.Order,
         };
         Tally tally = TallyFor(bracket.Owner);
-        if (bracket.Owner == 0UL) { tally.InvalidBrackets++; result.Outcome = PackApplyOutcome.Invalid; return result; }
-        // A native exception means the application did not complete: whatever the bracket saw is not a pack.
-        if (error != null) { result.Outcome = PackApplyOutcome.Invalid; return result; }
+        if (bracket.Owner == 0UL) { tally.UnreadableBrackets++; result.Outcome = PackApplyOutcome.Invalid; return result; }
+        // A native exception means the application did not complete: whatever the bracket saw is not a pack - and it
+        // is also not *nothing*. The item may have been consumed and a receiver may have been healed before the throw,
+        // so the application is counted as invalid (1.19.74 fix: it used to be neither counted nor counted against)
+        // and the run can no longer call its medical zero a counted zero.
+        if (error != null) { tally.InterruptedBrackets++; result.Outcome = PackApplyOutcome.Invalid; return result; }
         if (bracket.Gives > 0) { tally.Packs++; tally.Gives += bracket.Gives; result.Outcome = PackApplyOutcome.Applied; }
         else { tally.EmptyBrackets++; result.Outcome = PackApplyOutcome.Empty; }
         return result;
@@ -268,6 +299,9 @@ public sealed class MedicalPackCredit
     // Receivers whose row this machine could not write (unknown, left their slot, or had no row). Counted so the
     // diagnostic can say how many of a pack's proven receivers were shown, and never retried onto another row.
     public int LastSkipped { get; private set; }
+    // 1.19.74: the same skip, counted over the whole run. One of them is enough to make a row's medical zero an
+    // assumption instead of a count, which is why `MedicalCoverage` refuses the count while this is not zero.
+    public long Skipped { get; private set; }
 
     // Returns how many rows were credited. A receiver whose row this machine does not hold, or whose lookup is no
     // longer a slotted player, is skipped - it is never credited to somebody else, and the pack's user is never a
@@ -287,12 +321,12 @@ public sealed class MedicalPackCredit
             if (receiver == 0UL || !seen.Add(receiver)) continue;
             MedicalRowCandidate row = candidate(receiver);
             // The bracket already proved the receiver; the row only has to exist and belong to a slotted player.
-            if (!row.Known || !row.InSlot || row.Row == null) { LastSkipped++; continue; }
+            if (!row.Known || !row.InSlot || row.Row == null) { LastSkipped++; Skipped++; continue; }
             row.Row.CreditSelfSupply(SupplyPackKind.Medical);
             credited++;
         }
         return credited;
     }
 
-    public void Clear() => _credited.Clear();
+    public void Clear() { _credited.Clear(); LastSkipped = 0; Skipped = 0; }
 }

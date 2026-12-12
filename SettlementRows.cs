@@ -73,10 +73,8 @@ internal sealed class SettlementRows
             a.SelfSupplyUses = b.SelfSupplyUses; a.SelfAmmoUses = b.SelfAmmoUses;
             a.SelfToolUses = b.SelfToolUses; a.SelfMedicalUses = b.SelfMedicalUses;
             a.SelfSupplyKindsKnown = true;
-            // 1.19.41: the block arrives with a medical figure the other side counted, so it also carries whether that
-            // machine could confirm it. A row may know its split from a peer and still have no readable medical
-            // evidence of its own; the two flags are not the same fact.
-            a.SelfMedicalKnown |= b.SelfMedicalKnown;
+            // Medical confirmation belongs to the selected count, not the discarded snapshot.
+            a.SelfMedicalKnown = b.SelfMedicalKnown;
         }
         else if (a.SelfSupplyKindsKnown && b.SelfSupplyUses > a.SelfSupplyUses)
         {

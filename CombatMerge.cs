@@ -41,6 +41,11 @@ public static class CombatMerge
     // means it never saw one, which must never erase a count the local machine recorded.
     public static long MergeCount(long local, long host) => host != 0 ? host : local;
 
+    // The larger of two observed figures. Used only at the scan boundary where one description measured the activation
+    // count and the other counted the marks: there the fusion is "keep what was observed", never "the side that won the
+    // count wins everything", because the machine that read the cooldown very often has no confirmations to count.
+    private static long Peak(long local, long reported) => reported > local ? reported : local;
+
     // Whether a snapshot counted any kill at all. A kill total and the state split of those same kills
     // are one figure, so this is the question that decides whether a group may replace the one already
     // held: a snapshot that counted nothing never erases a figure another machine counted.
@@ -168,14 +173,44 @@ public static class CombatMerge
             impact.GlueHits = snap.GlueHits;
             impact.GluedEnemies = snap.GluedEnemies;
         }
-        if (!own && !impact.ScanUsesKnown)
+        // 1.19.78: a measured figure is taken whole, never merged with one somebody reported. `MergeCount` keeps the larger
+        // 1.19.78: the scan *count* is taken whole, never merged with one somebody reported - `MergeCount` keeps whichever
+        // side reported anything, which is exactly what could print an old positive count under a claim that it had been
+        // read off the holder's own cooldown. Both arrival orders end in the same place: a measured figure, a counted zero
+        // included, replaces a reported one however large, and a reported row never replaces a measured one.
+        //
+        // The first and cumulative marks are evidence of their own and do not ride that gate. The machine that measured the
+        // count is very often the one that counted no marks at all, and this row may already hold the marks the other side
+        // counted - so at that boundary the observed figures are kept by their own magnitude instead of being dropped with
+        // the count the branch refused. Every other pair keeps the released merge below.
+        bool measuredScan = !own && snap.Has2(SyncFlags2.ScanUsesMeasured);
+        bool measuredBoundary = !own && measuredScan != impact.ScanUsesKnown;
+        if (measuredScan || (!own && !impact.ScanUsesKnown))
         {
             // 1.19.41: only a row whose scanner this machine cannot read is filled from a snapshot. Where the cooldown
             // was observed here the local figure is the authoritative one, so an older peer's (or an echo of this
             // machine's own broadcast) larger number cannot overwrite it.
-            impact.ScanUses = MergeCount(impact.ScanUses, snap.ScanUses);
-            impact.ScanFirstMarks = MergeCount(impact.ScanFirstMarks, snap.ScanFirstMarks);
-            impact.ScanMarks = MergeCount(impact.ScanMarks, snap.ScanMarks);
+            impact.ScanUses = measuredScan ? snap.ScanUses : MergeCount(impact.ScanUses, snap.ScanUses);
+            if (measuredBoundary)
+            {
+                impact.ScanFirstMarks = Peak(impact.ScanFirstMarks, snap.ScanFirstMarks);
+                impact.ScanMarks = Peak(impact.ScanMarks, snap.ScanMarks);
+            }
+            else
+            {
+                impact.ScanFirstMarks = MergeCount(impact.ScanFirstMarks, snap.ScanFirstMarks);
+                impact.ScanMarks = MergeCount(impact.ScanMarks, snap.ScanMarks);
+            }
+            // The bit is set only here, only from a packet, and only on the packet whose count this block just took, so it
+            // can never outlive the figure it describes.
+            if (measuredScan) impact.ScanUsesKnown = true;
+        }
+        else if (measuredBoundary)
+        {
+            // The count was refused here - this machine read the cooldown itself - but the marks are not that figure's to
+            // refuse: a machine that cannot count its own confirmations must not erase the ones the other side counted.
+            impact.ScanFirstMarks = Peak(impact.ScanFirstMarks, snap.ScanFirstMarks);
+            impact.ScanMarks = Peak(impact.ScanMarks, snap.ScanMarks);
         }
         // The supply pair moves together: the number of uses and the sum they average over are one figure.
         // Taking one without the other is how an incoming row could report a mean built from a denominator
@@ -185,7 +220,23 @@ public static class CombatMerge
             impact.SupplyUses = snap.SupplyUses;
             impact.SupplyEfficiencySum = snap.SupplyEfficiencySum;
         }
-        impact.ScanEstimated |= snap.Has(SyncFlags.ScanEstimated);
+        // 1.19.78: the estimate marker follows the count it describes and nothing else.
+        //
+        //   * an incoming *measured* row carries an exact count, so its marker replaces whatever this row held;
+        //   * a row whose count this machine measured itself is never re-labelled, which is the other half of the fence
+        //     above - a later report cannot turn a measurement into an estimate;
+        //   * every other pair keeps the released union (`1.19.77`'s `|=`): neither side measured this count, so a `~`
+        //     this machine or another peer established stays true whichever row it arrived on and whatever the newer
+        //     snapshot says. Assigning here instead of OR-ing would drop the marker off a row that is still only an
+        //     estimate of its marks.
+        if (measuredScan)
+        {
+            impact.ScanEstimated = snap.Has(SyncFlags.ScanEstimated);
+        }
+        else if (!impact.ScanUsesKnown)
+        {
+            impact.ScanEstimated = impact.ScanEstimated || snap.Has(SyncFlags.ScanEstimated);
+        }
         // v7: the state split of the kill counters, this player's own supply consumption and the health it
         // actually lost. The kill split follows the plain kill counters (a figure somebody counted travels and
         // a zero never erases one); the consumption pair belongs to the player's own machine, so a received

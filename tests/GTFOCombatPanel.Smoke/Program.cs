@@ -2362,6 +2362,16 @@ internal static partial class Program
         //      the late-button and measurement gates are untouched, and the failure/client arithmetic is unchanged ----
         Console.WriteLine("---- 1.19.68: a host success board stops on the window's edge, not 2px past it ----");
         Release11968Scenarios.RunInto(Check);
+        // ---- 1.19.77 / 1.19.79: the medical pack a receiving machine could not count. The machine that applied a proven
+        //      native pack tells the receiving seat how many packs it has received from it; the receiver's own row counts
+        //      them (and no other row), a duplicate/out-of-order/older packet adds nothing, two givers add up, a bot or a
+        //      self-seat gets nothing, an old build consumes the kind - and 1.19.79 lets that packet travel from a host
+        //      as well, because a host's relay cannot fill a seat's own row: the receipt is the only witness either way
+        Console.WriteLine("---- 1.19.77/1.19.79: the receiving machine counts the medical packs applied to it ----");
+        Release11977Scenarios.RunInto(Check);
+        Console.WriteLine("---- 1.19.79: a modded host's application reaches the seat it healed, and a client's reaches the host ----");
+        Release11979Scenarios.RunInto(Check);
+        Release11978Scenarios.RunInto(Check);
         Console.WriteLine($"PASS: {_assertions} combat-panel assertions");
     }
     // The same slot arithmetic HudTable.BuildGrid performs at runtime, with every geometry constant
