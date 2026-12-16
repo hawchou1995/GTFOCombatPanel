@@ -99,7 +99,13 @@ try {
     if ($manifest.description.Length -gt 256) {
         throw "Thunderstore rejects a manifest description longer than 256 characters; this one is $($manifest.description.Length)."
     }
-    $hudProjection = (Get-Content (Join-Path $projectRoot 'PanelBehaviour.cs') -Raw).Contains('CombatSync.DisplayRows().OrderBy(')
+    # The HUD projects ONCE per refresh and sorts that same list. Since 1.19.79 the panel reads the frame-owned
+    # rows (`DisplayRowsForHud`), so the check names that door and additionally refuses a second `DisplayRows()`
+    # anywhere in the file - which would be a second full projection of the roster on every poll.
+    $panelSource = Get-Content (Join-Path $projectRoot 'PanelBehaviour.cs') -Raw
+    $hudProjection = $panelSource.Contains('List<CombatPlayer> squad = CombatSync.DisplayRowsForHud();') -and
+        $panelSource.Contains('squad.OrderBy(p => p.DisplaySlot)') -and
+        -not $panelSource.Contains('CombatSync.DisplayRows()')
     $resultProjection = (Get-Content (Join-Path $projectRoot 'ResultsDisplay.cs') -Raw).Contains('CombatTracker.SettlementView().OrderBy(')
     $handoff = (Get-Content (Join-Path $projectRoot 'CombatTracker.cs') -Raw).Contains('ResultRows.Update(CombatSync.DisplayRows(), CombatSync.Generation)')
     if (-not $hudProjection -or -not $resultProjection -or -not $handoff) {

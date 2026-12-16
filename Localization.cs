@@ -50,6 +50,18 @@ public static class CombatStrings
         }
     }
 
+    // HUD 专用的表头扩展。**只**给局内表格用，原 HeaderFields / Compose 一字不动。
+    // 弹丸列多一栏"穿透率/Pierce"（每颗命中弹丸平均命中不同敌数）；其它列原样返回。
+    public static string[] HudHeaderFields(PanelColumn column)
+    {
+        var head = HeaderFields(column);
+        if (column != PanelColumn.Projectiles) return head;
+        var widened = new string[head.Length + 1];
+        System.Array.Copy(head, widened, head.Length);
+        widened[head.Length] = Pick("穿透率", "Pierce");
+        return widened;
+    }
+
 
     public static string Damage { get { return Pick("伤害", "Damage"); } }
     public static string Share { get { return Pick("占比", "Share"); } }
@@ -106,10 +118,12 @@ public static class CombatStrings
             Pick("工具", "Tool"),
             Pick("主武器 · 伤害 / 占比", "Primary · damage / share"),
             Pick("主武器 · 命中 / 弱命", "Primary · hit / weak"),
-            Pick("主武器 · 弹丸", "Primary · pellets"),
+            // 1.19.80: 这一格多画一栏穿透率，行名跟着写全那个字段。旧归档键仍用 1.19.79 的行名，见下面的
+            // `ReleasedPelletsLabel`：屏幕上的标签变了，文件里的旧键不变。
+            Pick("主武器 · 弹丸 / 穿透率", "Primary · pellets / Pierce"),
             Pick("副武器 · 伤害 / 占比", "Secondary · damage / share"),
             Pick("副武器 · 命中 / 弱命", "Secondary · hit / weak"),
-            Pick("副武器 · 弹丸", "Secondary · pellets")
+            Pick("副武器 · 弹丸 / 穿透率", "Secondary · pellets / Pierce")
         };
     }
 
@@ -130,7 +144,9 @@ public static class CombatStrings
             case ImpactMetric.Kills: return Pick("击杀", "Kills");
             case ImpactMetric.Revives: return Pick("救援队友", "Revives");
             case ImpactMetric.WeakspotRate: return Pick("弱点命中率", "Weakspot rate");
-            case ImpactMetric.Accuracy: return Pick("命中率", "Hit rate");
+            // 1.19.80: 命中率与总穿透率并排一格，行名像其它双字段行一样写全两个字段（旧归档键仍是
+            // `命中率 / Hit rate`，见 `ReleasedAccuracyLabel`）。
+            case ImpactMetric.Accuracy: return Pick("命中率 / 穿透率", "Hit rate / Pierce");
             // 1.19.34: one row, four fields - the utilization the score is built from and this player's own pack
             // use split into the three packs. Nothing about the order or the number of rows changed.
             case ImpactMetric.SupplyEfficiency: return SupplyRowLabel;
@@ -143,6 +159,15 @@ public static class CombatStrings
             default: return string.Empty;
         }
     }
+
+    // ---- 1.19.80: 1.19.79 的行名，归档的旧键仍用它们 -------------------------------------------
+    // 屏幕上命中率、主/副弹丸三行现在各多画一栏穿透率，行名也跟着写全了字段；归档的旧键与旧值却必须
+    // 与 1.19.79 的文件一致：键仍叫旧行名，命中率仍只写原百分比，弹丸仍只写原三元组（读不出时仍是
+    // 单个 —）。穿透的数字已在新键 `penetration`（每名玩家）与 `weapons[]`（每把枪）里各写一次，
+    // 旧键不重复它，读旧键的脚本照旧解析得动。
+    public static string ReleasedAccuracyLabel { get { return Pick("命中率", "Hit rate"); } }
+    public static string ReleasedPelletsLabel(bool primary)
+        => primary ? Pick("主武器 · 弹丸", "Primary · pellets") : Pick("副武器 · 弹丸", "Secondary · pellets");
 
     // ---- sentences: the user's wording, or the shipping one -------------------------------------
     // A title is the scoring file's when it carries one for that sentence, and the shipping wording

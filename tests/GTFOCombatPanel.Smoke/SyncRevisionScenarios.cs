@@ -430,7 +430,7 @@ internal static partial class Program
 
         var ownRow = new CombatPlayer(0x91UL) { DisplaySlot = 1 };
         ownRow.Total.AddEnemyDamage(600);
-        CombatPlayer projected = CombatMerge.Project(ownRow);
+        CombatPlayer projected = ownRow.Clone();
         projected.Total.SquadDamageEstimated = client.SquadFromHostPartial;
         Check(CombatStatsFormatter.FormatShare(projected.Total, client.SquadFromHost).StartsWith("~"),
             "P1: so the share it prints says it is an estimate rather than reading as the squad's measurement");

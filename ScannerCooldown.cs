@@ -41,8 +41,10 @@ public enum ScannerCooldownSignal
 // 1.19.70 - what "later than the last one this holder showed" left out. A ledger that starts from
 // `_lastStart = NaN` has no start to compare with, so the *first* cooldown it ever saw while busy was counted
 // as a scan. A cooldown that was already running when the expedition began looking - a level-entry residue -
-// is exactly that first sample. Counting it as a scan would credit an activation even when the player did
-// not scan. The activation figure therefore needs a baseline before it may count anything:
+// is exactly that first sample, and the recorded 1.19.69 Test archive shows what it cost: `ReadyToStartLevel
+// -> InLevel`, `tagging=False`, and `activations=1, completions=0, repeats=0` for a player who had not
+// scanned (`LogOutput.log:24506, 24509-24510`; the same 1/0/0 figure in the r5 freeze archive, and the same
+// symptom in r4). The activation figure therefore needs a baseline before it may count anything:
 //
 //   - an active cooldown this ledger has not seen before is a *baseline*, never a scan (1.19.70);
 //   - a read idle sample is a baseline too, and it is what makes the first real scan countable - the normal

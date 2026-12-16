@@ -183,5 +183,6 @@ internal static class PluginInfo
     // 1.19.71: default settlement bounds and glyphs depend on the window, not on native page elements.
     // 1.19.72–79: receiver-side medical counts, supply efficiency and remote scan rounds.
     // The v8 snapshot size is unchanged. Receipts and estimates use separate packet kinds.
-    internal const string Version = "1.19.79";
+    // 1.19.80-81: penetration display and cross-run isolation.
+    internal const string Version = "1.19.81";
 }

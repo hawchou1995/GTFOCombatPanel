@@ -63,6 +63,15 @@ internal static class SquadNet
     // 1.19.78: the host's grouping of a player's scan rounds, which no other machine can form. A peer that does not know
     // the kind never fires it, and no packet this build already reads is affected.
     internal static Action<ulong, uint, ScanRoundEstimate> OnScanRoundEstimate;
+    // 1.19.80: one player's own penetration pair, stated by the machine that owns that row. A peer that does not know the
+    // kind never fires it, and no packet this build already reads is affected.
+    internal static Action<ulong, uint, PenetrationReport> OnPenetrationReport;
+
+    // 1.19.80: the run this machine is in, read once when the channel hands a packet over and once when the main thread
+    // drains it (`SquadExchange.Generation`). A packet accepted in one run must not be delivered in the next one, and the
+    // queue is where that crossing is still visible. Left null by callers that do not have an exchange - the headless
+    // suites - which then keep the released behaviour.
+    internal static Func<uint> LocalEpoch;
 
     // Whether this machine may put one of its own packets on the wire for a peer, and which packet it is: the
     // transport asks with the kind it is about to hand over, because the bounded probe this build shares with its
@@ -84,6 +93,10 @@ internal static class SquadNet
         public MedicalReceipt Receipt;
         // 1.19.78: set for `ScanRoundEstimate` only.
         public ScanRoundEstimate ScanEstimate;
+        // 1.19.80: set for `PenetrationReport` only.
+        public PenetrationReport Penetration;
+        // 1.19.80: the run this machine was in when the channel accepted the packet.
+        public uint Epoch;
         public bool ViaApi;
     }
     private static readonly ConcurrentQueue<Queued> Queue = new ConcurrentQueue<Queued>();
@@ -320,13 +333,17 @@ internal static class SquadNet
     internal static bool TryAcceptApiPayload(ulong sender, byte[] payload, int length)
     {
         if (payload == null || payload.Length == 0) return false;
+        // 1.19.80: this machine's run, read before the packet is looked at. The fence on the queue is only as good as
+        // the run recorded with the packet, so it is taken from the moment the channel handed it over rather than from
+        // whatever this machine is in by the time it is parked.
+        uint epoch = LocalEpoch != null ? LocalEpoch() : 0u;
         int available = length <= 0 || length > payload.Length ? payload.Length : length;
         int framed = SquadPackets.FramedLength(payload, available);
         // A payload with no complete header of ours is parsed as it stands, so it stays `Malformed` - counted
         // and reported - instead of being silently ignored or guessed at.
         SquadPacket packet = SquadPackets.Parse(payload, framed > 0 ? framed : available);
         if (!packet.IsOurs) return false;
-        Enqueue(packet, sender, true);
+        Enqueue(packet, sender, true, epoch);
         return true;
     }
 
@@ -364,6 +381,15 @@ internal static class SquadNet
     {
         if (target == null) return;
         Send(SquadPacketKind.ScanRoundEstimate, SquadPackets.ScanRoundEstimatePacket(estimate, generation, SyncProtocol.Version), target);
+    }
+
+    // 1.19.80: one player's own penetration pair, beside that player's own row. The row, its pack kinds, the receipt and the
+    // scan-round grouping are untouched; a peer that does not know kind 6 consumes this packet and draws exactly what it
+    // drew before.
+    internal static void SendPenetrationReport(SNet_Player target, in PenetrationReport report, uint generation)
+    {
+        if (target == null) return;
+        Send(SquadPacketKind.PenetrationReport, SquadPackets.PenetrationReportPacket(report, generation, SyncProtocol.Version), target);
     }
 
     // The packet's own kind travels with it, because the gate below answers per kind: the bounded probe pays for a
@@ -484,6 +510,9 @@ internal static class SquadNet
     internal static bool TryAccept(Il2CppStructArray<byte> bytes, uint size, ulong sender)
     {
         bool claimed = false;
+        // 1.19.80: the run this packet was *received* in, read before anything is decoded - the same rule as the API
+        // door above, and for the same reason: the queue's fence can only be as good as the run recorded with it.
+        uint epoch = LocalEpoch != null ? LocalEpoch() : 0u;
         try
         {
             if (bytes == null) return false;
@@ -496,7 +525,7 @@ internal static class SquadNet
             // Ours, so it is consumed here whatever happens next: handing a half-read packet to the game
             // would make it look for a replicator that does not exist.
             claimed = true;
-            Enqueue(packet, sender, false);
+            Enqueue(packet, sender, false, epoch);
             return true;
         }
         catch (Exception error)
@@ -515,7 +544,7 @@ internal static class SquadNet
         }
     }
 
-    private static void Enqueue(in SquadPacket packet, ulong sender, bool viaApi)
+    private static void Enqueue(in SquadPacket packet, ulong sender, bool viaApi, uint epoch)
     {
         if (packet.Kind == SquadPacketKind.Foreign) return;
         // Which transport this peer actually answered on - and only when the packet decoded. A packet the
@@ -527,7 +556,8 @@ internal static class SquadNet
         // 1.19.77: and so does a medical receipt.
         if (sender != 0UL && (packet.Kind == SquadPacketKind.Hello || packet.Kind == SquadPacketKind.Snapshot
             || packet.Kind == SquadPacketKind.SupplyKinds || packet.Kind == SquadPacketKind.MedicalReceipt
-            || packet.Kind == SquadPacketKind.ScanRoundEstimate))
+            || packet.Kind == SquadPacketKind.ScanRoundEstimate
+            || packet.Kind == SquadPacketKind.PenetrationReport))
             Route[sender] = new RouteEntry(viaApi, Seconds);
         // Bounded, and bounded by dropping the oldest: the counter is raised once and lowered once per drop,
         // so a stalled main thread cannot grow the queue without limit and the queue cannot be emptied by the
@@ -548,7 +578,7 @@ internal static class SquadNet
             // and snapshot packets intentionally carry no sender field (Parse leaves it zero).
             Kind = packet.Kind, Sender = sender, HelloOwner = packet.Sender, Generation = packet.Generation,
             Version = packet.Version, Snapshot = packet.Snapshot, Kinds = packet.Kinds, Receipt = packet.Receipt,
-            ScanEstimate = packet.ScanEstimate, ViaApi = viaApi
+            ScanEstimate = packet.ScanEstimate, Penetration = packet.Penetration, Epoch = epoch, ViaApi = viaApi
         });
     }
 
@@ -560,6 +590,9 @@ internal static class SquadNet
         while (budget-- > 0 && Queue.TryDequeue(out Queued queued))
         {
             Interlocked.Decrement(ref _queued);
+            // 1.19.80: a packet queued in a run this machine has left is dropped before any handler can write it into a row.
+            uint epochNow = LocalEpoch != null ? LocalEpoch() : 0u;
+            if (queued.Epoch != 0u && epochNow != 0u && queued.Epoch != epochNow) continue;
             try
             {
                 switch (queued.Kind)
@@ -584,6 +617,11 @@ internal static class SquadNet
                     // it; a client that was told nothing keeps printing the dash it printed before.
                     case SquadPacketKind.ScanRoundEstimate:
                         OnScanRoundEstimate?.Invoke(queued.Sender, queued.Generation, queued.ScanEstimate);
+                        break;
+                    // 1.19.80: one player's own penetration pair. A peer that does not know the kind never fires it; a row
+                    // whose pair was never sent keeps whatever its own machine measured and prints the dash otherwise.
+                    case SquadPacketKind.PenetrationReport:
+                        OnPenetrationReport?.Invoke(queued.Sender, queued.Generation, queued.Penetration);
                         break;
                     case SquadPacketKind.VersionMismatch:
                         OnProtocolMismatch?.Invoke(queued.Sender, queued.Version);

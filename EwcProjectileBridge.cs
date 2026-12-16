@@ -103,7 +103,9 @@ internal static class EwcProjectileBridge
             var enemy = limb?.m_base ?? damageable?.TryCast<Dam_EnemyDamageBase>();
             bool isEnemy = enemy != null && enemy.Owner != null && enemy.TryCast<Dam_StaticEnemyDamage>() == null;
             bool weak = limb != null && limb.m_type == eLimbDamageType.Weakspot;
-            Flights.Hit(pointer, token, isEnemy, weak);
+            // Same entity key the native path uses: the enemy base pointer, shared by every limb of one enemy.
+            IntPtr enemyKey = isEnemy ? enemy.Pointer : IntPtr.Zero;
+            Flights.Hit(pointer, token, isEnemy, weak, enemyKey);
         }
         catch (Exception error) { Warn("hit could not be identified; event ignored", error); }
     }

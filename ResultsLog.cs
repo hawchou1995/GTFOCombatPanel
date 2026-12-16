@@ -44,6 +44,8 @@ public static class ResultsLog
             // The new counters are written as the numbers they are, not only as the text of a cell: the cell
             // carries a merged rendering ("12 (3 ~sleeping)"), which cannot be read back into figures.
             AppendCounters(text, entry.Input == null ? null : entry.Input.Counters);
+            // 同一名玩家的穿透三段样本，紧跟在他自己的计数器之后。
+            AppendPenetration(text, entry.Input);
             // Every row of the board under the name it carries on screen, in board order - exactly one key per row.
             //
             // 1.19.60: the supply row used to be written twice. 1.19.34 added a second key under the released
@@ -61,7 +63,8 @@ public static class ResultsLog
             {
                 string label = Label(board, row);
                 if (string.IsNullOrEmpty(label)) continue;
-                text.Append("      \"").Append(Escape(label)).Append("\": \"").Append(Escape(board.Joined(row, column))).Append("\",\n");
+                string value = ArchivedCell(board, row, column, entry, ref label);
+                text.Append("      \"").Append(Escape(label)).Append("\": \"").Append(Escape(value)).Append("\",\n");
             }
             // 1.19.64: the rows of a slot that held more than one measured weapon, one entry each. Nothing above
             // changes: the board's own keys still carry the one row the slot drew, and this block carries the rest.
@@ -130,6 +133,10 @@ public static class ResultsLog
             text.Append(", \"hits\": ").Append(Count(weapon.Hits));
             text.Append(", \"weakspots\": ").Append(Count(weapon.Weakspots));
             text.Append(", \"accuracyEstimated\": ").Append(weapon.AccuracyEstimated ? "true" : "false");
+            // 这一行枪自己的穿透样本，三件一起写；未观测时是 null + false。
+            text.Append(", \"penetrationHits\": ").Append(Count(weapon.PenetrationHits));
+            text.Append(", \"penetrationPellets\": ").Append(Count(weapon.PenetrationPellets));
+            text.Append(", \"penetrationObserved\": ").Append(weapon.PenetrationObserved ? "true" : "false");
             text.Append(index + 1 == input.SlotWeapons.Count ? " }\n" : " },\n");
         }
         text.Append("      ],\n");
@@ -155,6 +162,32 @@ public static class ResultsLog
         text.Append("  },\n");
     }
 
+    // 穿透率的三段样本——本人总计、主武器、副武器——作为数字写进文件，和屏幕上那一格是同一个数。
+    // 这是新增的键，原有每一个键和它的值一个字没动：总计那格多出来的 × 只出现在屏幕上，文件里换成下面这三个数字，
+    // 读者不必去解析 "1.50×"，也不会把 — 当成 0。样本未观测时写 null，绝不写一个假的 0。
+    private static void AppendPenetration(StringBuilder text, ImpactInput input)
+    {
+        if (input == null) return;
+        text.Append("      \"penetration\": {\n");
+        AppendPenetrationSample(text, "total", input.PenetrationHits, input.PenetrationPellets, input.PenetrationObserved, false);
+        AppendPenetrationSample(text, "primary", input.Primary, false);
+        AppendPenetrationSample(text, "secondary", input.Secondary, true);
+        text.Append("      },\n");
+    }
+
+    private static void AppendPenetrationSample(StringBuilder text, string name, long hits, long pellets, bool observed, bool last)
+    {
+        text.Append("        \"").Append(name).Append("\": { \"hits\": ").Append(observed ? Count(hits) : "null");
+        text.Append(", \"pellets\": ").Append(observed ? Count(pellets) : "null");
+        text.Append(", \"observed\": ").Append(observed ? "true" : "false").Append(" }").Append(last ? "\n" : ",\n");
+    }
+
+    private static void AppendPenetrationSample(StringBuilder text, string name, PlayerCombatStats stats, bool last)
+        => AppendPenetrationSample(text, name,
+            stats != null ? stats.PenetrationHits : 0,
+            stats != null ? stats.PenetrationPellets : 0,
+            stats != null && stats.PenetrationObserved, last);
+
     private static string Count(long value)
         => (value < 0 ? 0 : value).ToString(CultureInfo.InvariantCulture);
 
@@ -173,6 +206,38 @@ public static class ResultsLog
         catch { return string.Empty; }
     }
 
+    // 1.19.80: 结算页给命中率、主/副弹丸三行各多画了一栏穿透率，行名跟着写全了字段；归档的旧键与旧值
+    // 必须仍是 1.19.79 的样子，读旧键的脚本才不会被一个多出来的 × 或第四栏断掉：
+    //   * 键仍是 1.19.79 的行名（`命中率 / Hit rate`、`主武器 · 弹丸 / Primary · pellets`、副武器同）；
+    //   * 命中率只写原来那个百分比 —— 板面这一格的第一个字段就是它，一字未动；
+    //   * 主/副弹丸只写原来的三元组，读不出时仍是单个 `—`，绝不多写一栏。
+    // 穿透的数字已经在新键里各写一次：每名玩家的 `penetration` 与每把枪的 `weapons[].penetration*`。
+    private static string ArchivedCell(ImpactBoardLayout board, int row, int column, ImpactEntry entry, ref string label)
+    {
+        ImpactInput input = entry == null ? null : entry.Input;
+        bool hasKinds = board.Kinds != null && board.Kinds.Length == board.Rows;
+        ImpactRowKind kind = hasKinds ? board.Kinds[row] : ImpactRowKind.Metric;
+        if (kind == ImpactRowKind.PrimaryPellets || kind == ImpactRowKind.SecondaryPellets)
+        {
+            bool primary = kind == ImpactRowKind.PrimaryPellets;
+            label = CombatStrings.ReleasedPelletsLabel(primary);
+            return ReleasedPellets(input == null ? null : (primary ? input.Primary : input.Secondary));
+        }
+        bool hasMetrics = board.Metrics != null && board.Metrics.Length == board.Rows;
+        if (hasMetrics && board.Metrics[row] == ImpactMetric.Accuracy)
+        {
+            label = CombatStrings.ReleasedAccuracyLabel;
+            string[] cell = board.Cell(row, column);
+            return cell.Length > 0 ? cell[0] : CombatStrings.Placeholder;
+        }
+        return board.Joined(row, column);
+    }
+
+    // 1.19.79 的弹丸那一格：没有这把枪是单个 —，有枪是「总弹丸 / 命中 / 弱点」三元组（从来没读到命中率时也是单个 —）。
+    private static string ReleasedPellets(PlayerCombatStats stats)
+        => stats == null
+            ? CombatStrings.Placeholder
+            : string.Join(ImpactBoard.ValueSeparator, CombatStatsFormatter.ProjectileFields(stats));
     // A score is the one figure this file computes nothing about: it is whatever the board scored. The
     // culture is pinned so the file reads the same on any machine, and a non-finite value can never leak in.
     private static string Decimal(double value)

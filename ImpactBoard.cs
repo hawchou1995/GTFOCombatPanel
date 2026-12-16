@@ -26,6 +26,9 @@ public sealed class ImpactBoardLayout
     public PanelColumn[] Columns;
     public string[][][] Text;
     public ImpactTone[][] Tones;
+    // 1.19.80: 每个指标行画的是哪一项指标（非指标行是 null）。归档凭它找到命中率那一行，不必去认
+    // 一行本地化后的行名，就能沿用 1.19.79 的旧键写旧值。
+    public ImpactMetric?[] Metrics;
     public ImpactRowKind[] Kinds;
     // 1.19.62: the round's created-enemy figure as the settlement header prints it - one string for the whole
     // board, never one per column. It is a property of the run, not of a player, so it is not a row and not a cell:
@@ -161,6 +164,11 @@ public static class ImpactBoard
         Array.Copy(tail, 0, joined, head.Length, tail.Length);
         return joined;
     }
+    // 结算页的弹丸格 = 原来的三个弹丸数字 + 紧跟其后的穿透率（`1.50x`）。`ProjectileFields` 本身没动，
+    // 所以局内表格、HUD 和一切读它的地方仍然是那三个字段；这一格与 HUD 弹丸列用的是同一个加宽（`HudFields`），
+    // 不再各写一份。没有这把枪（null）时仍只给单个占位符，不追加穿透栏——这与 `HudFields(null, ...)` 不同。
+    public static string[] ImpactProjectileFields(PlayerCombatStats stats)
+        => stats == null ? new[] { CombatStrings.Placeholder } : CombatStatsFormatter.HudFields(stats, PanelColumn.Projectiles);
 
     public static ImpactBoardLayout Build(ImpactReport report, bool splitKillTiers, bool expeditionSucceeded)
     {
@@ -177,6 +185,7 @@ public static class ImpactBoard
         var text = new string[rows][][];
         var tones = new ImpactTone[rows][];
         var kinds = new ImpactRowKind[rows];
+        var metrics = new ImpactMetric?[rows];
         for (int row = 0; row < rows; row++)
         {
             text[row] = new string[columns][];
@@ -216,10 +225,10 @@ public static class ImpactBoard
 
             Put(text, tones, (int)ImpactRowKind.PrimaryDamage, column, WeaponFields(input.Primary, PanelColumn.DamageAndShare, squadDamage));
             Put(text, tones, (int)ImpactRowKind.PrimaryHit, column, WeaponFields(input.Primary, PanelColumn.Accuracy, PanelColumn.WeakspotAccuracy, squadDamage));
-            Put(text, tones, (int)ImpactRowKind.PrimaryPellets, column, WeaponFields(input.Primary, PanelColumn.Projectiles, squadDamage));
+            Put(text, tones, (int)ImpactRowKind.PrimaryPellets, column, ImpactProjectileFields(input.Primary));
             Put(text, tones, (int)ImpactRowKind.SecondaryDamage, column, WeaponFields(input.Secondary, PanelColumn.DamageAndShare, squadDamage));
             Put(text, tones, (int)ImpactRowKind.SecondaryHit, column, WeaponFields(input.Secondary, PanelColumn.Accuracy, PanelColumn.WeakspotAccuracy, squadDamage));
-            Put(text, tones, (int)ImpactRowKind.SecondaryPellets, column, WeaponFields(input.Secondary, PanelColumn.Projectiles, squadDamage));
+            Put(text, tones, (int)ImpactRowKind.SecondaryPellets, column, ImpactProjectileFields(input.Secondary));
         }
 
         // ---- the metric rows, in descending weight -------------------------------------------
@@ -229,15 +238,15 @@ public static class ImpactBoard
             ImpactMetric metric = ImpactScoring.Order[index];
             if (metric == ImpactMetric.Kills && splitKillTiers)
             {
-                metricRow = MetricRow(report, text, tones, kinds, metricRow, entries, metric, KillTier.Minor, true, expeditionSucceeded, squadDamage);
-                metricRow = MetricRow(report, text, tones, kinds, metricRow, entries, metric, KillTier.Elite, true, expeditionSucceeded, squadDamage);
-                metricRow = MetricRow(report, text, tones, kinds, metricRow, entries, metric, KillTier.Boss, true, expeditionSucceeded, squadDamage);
-                metricRow = MetricRow(report, text, tones, kinds, metricRow, entries, ImpactMetric.MeleeKills, KillTier.Minor, false, expeditionSucceeded, squadDamage);
-                metricRow = MetricRow(report, text, tones, kinds, metricRow, entries, ImpactMetric.ScoutKills, KillTier.Minor, false, expeditionSucceeded, squadDamage);
+                metricRow = MetricRow(report, text, tones, kinds, metrics, metricRow, entries, metric, KillTier.Minor, true, expeditionSucceeded, squadDamage);
+                metricRow = MetricRow(report, text, tones, kinds, metrics, metricRow, entries, metric, KillTier.Elite, true, expeditionSucceeded, squadDamage);
+                metricRow = MetricRow(report, text, tones, kinds, metrics, metricRow, entries, metric, KillTier.Boss, true, expeditionSucceeded, squadDamage);
+                metricRow = MetricRow(report, text, tones, kinds, metrics, metricRow, entries, ImpactMetric.MeleeKills, KillTier.Minor, false, expeditionSucceeded, squadDamage);
+                metricRow = MetricRow(report, text, tones, kinds, metrics, metricRow, entries, ImpactMetric.ScoutKills, KillTier.Minor, false, expeditionSucceeded, squadDamage);
                 continue;
             }
             if (splitKillTiers && (metric == ImpactMetric.MeleeKills || metric == ImpactMetric.ScoutKills)) continue;
-            metricRow = MetricRow(report, text, tones, kinds, metricRow, entries, metric, KillTier.Minor, false, expeditionSucceeded, squadDamage);
+            metricRow = MetricRow(report, text, tones, kinds, metrics, metricRow, entries, metric, KillTier.Minor, false, expeditionSucceeded, squadDamage);
         }
 
         // 1.19.62: the round's created-enemy figure travels with the board it belongs to, as one line for the whole
@@ -246,7 +255,7 @@ public static class ImpactBoard
         // geometry untouched.
         return new ImpactBoardLayout
         {
-            Columns = columnsArray, Text = text, Tones = tones, Kinds = kinds,
+            Columns = columnsArray, Text = text, Tones = tones, Kinds = kinds, Metrics = metrics,
             Figure = SettlementSpawns.Figure(report.Spawns)
         };
     }
@@ -348,11 +357,12 @@ public static class ImpactBoard
         return (estimated ? "~" : string.Empty) + share.ToString("0.0", CultureInfo.InvariantCulture) + "%";
     }
 
-    private static int MetricRow(ImpactReport report, string[][][] text, ImpactTone[][] tones, ImpactRowKind[] kinds, int row,
+    private static int MetricRow(ImpactReport report, string[][][] text, ImpactTone[][] tones, ImpactRowKind[] kinds, ImpactMetric?[] metrics, int row,
         List<ImpactEntry> entries, ImpactMetric metric, KillTier tier, bool split, bool expeditionSucceeded, double squadDamage)
     {
         if (row < 0 || row >= text.Length) return Math.Max(0, row);
         kinds[row] = ImpactRowKind.Metric;
+        metrics[row] = metric;
         string label = CombatStrings.MetricLabel(metric);
         if (split) label = CombatStrings.KillRowLabel(tier);
         Put(text, tones, row, 0, Single(label));
@@ -389,7 +399,14 @@ public static class ImpactBoard
                 return Single(TierKillText(counters, tier));
             case ImpactMetric.Revives: return Single(Count(counters.Revives));
             case ImpactMetric.WeakspotRate: return Single(RateText(entry.Input, true));
-            case ImpactMetric.Accuracy: return Single(RateText(entry.Input, false));
+            // 总命中率和总穿透率并排一格。原来那一个字段（`RateText`）一个字都没动，新的 × 只是它后面的第二个
+            // 字段；总计穿透率是原始分子分母的比值，不是若干已经算成小数的行再平均一次。
+            case ImpactMetric.Accuracy:
+                return new[]
+                {
+                    RateText(entry.Input, false),
+                    CombatStatsFormatter.PenetrationText(entry.Input.PenetrationHits, entry.Input.PenetrationPellets, entry.Input.PenetrationObserved)
+                };
             // 1.19.34: the utilization the score was built from, then this player's own pack use split by the pack
             // it was - `补给效率 / 弹药包 / 工具包 / 血包`, all in the one cell this row has always had.
             case ImpactMetric.SupplyEfficiency:

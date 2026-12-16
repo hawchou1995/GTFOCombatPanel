@@ -969,7 +969,7 @@ internal static class ResultsPageScenarios
 
         // ---- 同一个 roster，两种分辨率：归一化位置与大小一致 ------------------------------------------
         //
-        // 回放两种分辨率的条带：两条带的下界都是
+        // 回放日志里的两帧：两条带的下界都是
         // 主机「返回大厅」按钮上沿减 MessageGap，上界都是上面那条窗口上沿，room 就分别是 806px 与 1082px。
         const float wall1080 = 846f, wall1440 = 1130f, messageGap = 16f;
         float top1080 = ResultAutoBoardContract.TopMargin(1080f) + ResultsBounds.Clearance(1080f);

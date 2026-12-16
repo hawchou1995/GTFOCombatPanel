@@ -415,8 +415,15 @@ public sealed class PanelBehaviour : MonoBehaviour
         // rest of the level, at this poll and never per frame.
         if (Plugin.AnchorToFlashlight.Value && _anchorLocked) WatchEquipmentBand(layer, Time.unscaledTime);
         var columns = Columns();
-        var players = CombatSync.DisplayRows().OrderBy(p => p.DisplaySlot).Take(MaxPlayers).ToList();
-        _content = BuildTable(columns, players);
+        // The squad list is projected ONCE per refresh, from the full roster, and the denominator is taken from
+        // that same list before it is sorted and truncated - a second projection would be a second full pass,
+        // and dividing by the drawn rows would leave out a seat that did not fit on the table. The rows are this
+        // poll's own: `DisplayRowsForHud` may hand the same instance back on the next poll, so nothing here may
+        // keep them past this method.
+        List<CombatPlayer> squad = CombatSync.DisplayRowsForHud();
+        double? squadDamage = CombatTracker.SquadEnemyDamageOf(squad);
+        var players = squad.OrderBy(p => p.DisplaySlot).Take(MaxPlayers).ToList();
+        _content = BuildTable(columns, players, squadDamage);
         _grid = HudTable.BuildGrid(_content, FontSize(), Plugin.Density, Screen.width, Screen.height);
         if (_grid == null) { _content = null; return; }
         // 1.19.47: a poll that cannot place the table clears the rectangle this round was drawing it at. `_grid` going
@@ -440,7 +447,7 @@ public sealed class PanelBehaviour : MonoBehaviour
     // One field list per cell: a merged column's values are split so each one gets its own
     // right-aligned slot, and the header is split the same way so labels line up with them.
     [HideFromIl2Cpp]
-    private static TableContent BuildTable(IReadOnlyList<PanelColumn> columns, IReadOnlyList<CombatPlayer> players)
+    private static TableContent BuildTable(IReadOnlyList<PanelColumn> columns, IReadOnlyList<CombatPlayer> players, double? squadDamage)
     {
         int rows = players.Count + 1;
         var text = new string[rows][][];
@@ -448,10 +455,10 @@ public sealed class PanelBehaviour : MonoBehaviour
         text[0] = new string[columns.Count][];
         for (int column = 0; column < columns.Count; column++)
         {
-            text[0][column] = CombatStrings.HeaderFields(columns[column]);
+            text[0][column] = CombatStrings.HudHeaderFields(columns[column]);
             colors[0, column] = Color.white;
         }
-        double? squad = CombatTracker.SquadEnemyDamage;
+        double? squad = squadDamage;
         for (int row = 0; row < players.Count; row++)
         {
             text[row + 1] = new string[columns.Count][];
@@ -459,7 +466,7 @@ public sealed class PanelBehaviour : MonoBehaviour
             {
                 text[row + 1][column] = column == 0
                     ? new[] { CombatStatsFormatter.FullPlayerName(players[row].Name) }
-                    : CombatStatsFormatter.Fields(players[row].Total, columns[column], squad);
+                    : CombatStatsFormatter.HudFields(players[row].Total, columns[column], squad);
                 colors[row + 1, column] = column == 0 ? CombatTracker.PlayerColor(players[row].Lookup) : Color.white;
             }
         }

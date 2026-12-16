@@ -26,6 +26,8 @@
     <!-- 1.19.77: the medical receipt rule (outbound per application, inbound per giver, the one projection) is plain
          numbers, so it is linked here and driven as the shipped code. -->
     <Compile Include="..\..\MedicalReceipts.cs" Link="MedicalReceipts.cs" />
+    <!-- Task E: the penetration pair one player's own machine states for its own row (transport half only). -->
+    <Compile Include="..\..\PenetrationReport.cs" Link="PenetrationReport.cs" />
     <Compile Include="..\..\FriendlyFireAttributionLedger.cs" Link="FriendlyFireAttributionLedger.cs" />
     <Compile Include="..\..\SupplyUse.cs" Link="SupplyUse.cs" />
     <Compile Include="..\..\PackApplication.cs" Link="PackApplication.cs" />

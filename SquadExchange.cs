@@ -24,7 +24,7 @@ public readonly struct SquadPeer
 
 // 1.19.34: `SupplyKinds` carries the split of a row's own pack use, which travels beside the row rather than inside it so
 // that a peer on the v8 protocol keeps reading every row this build sends.
-public enum SquadSendKind { Hello, Snapshot, SupplyKinds, MedicalReceipt, ScanRoundEstimate }
+public enum SquadSendKind { Hello, Snapshot, SupplyKinds, MedicalReceipt, ScanRoundEstimate, PenetrationReport }
 
 // One packet the exchange wants put on the wire this tick. The exchange never touches SNet itself, which
 // is what lets the whole exchange be driven in memory by the headless suite.
@@ -39,30 +39,39 @@ public readonly struct SquadSend
     public readonly MedicalReceipt Receipt;
     // 1.19.78: set for `ScanRoundEstimate` only, where the snapshot, the kinds and the receipt are default.
     public readonly ScanRoundEstimate Estimate;
+    // 1.19.80: set for `PenetrationReport` only.
+    public readonly PenetrationReport Penetration;
     public readonly uint Generation;
 
     public SquadSend(SquadSendKind kind, ulong target, in SyncSnapshot snapshot, uint generation)
     {
         Kind = kind; Target = target; Snapshot = snapshot; Kinds = default; Receipt = default;
-        Estimate = default; Generation = generation;
+        Estimate = default; Generation = generation; Penetration = default;
     }
 
     private SquadSend(SquadSendKind kind, ulong target, in SyncSnapshot snapshot, in SyncProtocol.SupplyKinds kinds, uint generation)
     {
         Kind = kind; Target = target; Snapshot = snapshot; Kinds = kinds; Receipt = default;
-        Estimate = default; Generation = generation;
+        Estimate = default; Generation = generation; Penetration = default;
     }
 
     private SquadSend(SquadSendKind kind, ulong target, in MedicalReceipt receipt, uint generation)
     {
         Kind = kind; Target = target; Snapshot = default; Kinds = default; Receipt = receipt;
-        Estimate = default; Generation = generation;
+        Estimate = default; Generation = generation; Penetration = default;
     }
 
     private SquadSend(SquadSendKind kind, ulong target, in ScanRoundEstimate estimate, uint generation)
     {
         Kind = kind; Target = target; Snapshot = default; Kinds = default; Receipt = default;
-        Estimate = estimate; Generation = generation;
+        Estimate = estimate; Generation = generation; Penetration = default;
+    }
+
+    // 1.19.80: the pair body comes first for the same reason the receipt's and the grouping's do.
+    private SquadSend(SquadSendKind kind, ulong target, in PenetrationReport report, uint generation)
+    {
+        Kind = kind; Target = target; Snapshot = default; Kinds = default; Receipt = default;
+        Estimate = default; Penetration = report; Generation = generation;
     }
 
     // 1.19.34: the kinds packet. A factory rather than an overload, so a caller that passes `default` for a body keeps
@@ -77,6 +86,10 @@ public readonly struct SquadSend
     // 1.19.78: the host's grouping of one player's scan rounds, addressed to one peer and about one player.
     public static SquadSend OfScanRoundEstimate(ulong target, in ScanRoundEstimate estimate, uint generation)
         => new SquadSend(SquadSendKind.ScanRoundEstimate, target, estimate, generation);
+
+    // 1.19.80: this machine's own penetration pair, addressed to one peer and about this machine's own seat.
+    public static SquadSend OfPenetrationReport(ulong target, in PenetrationReport report, uint generation)
+        => new SquadSend(SquadSendKind.PenetrationReport, target, report, generation);
 }
 
 // What the exchange decided about one received packet, with everything the diagnostic line needs: who it
@@ -146,6 +159,9 @@ internal sealed class SquadExchange
     // 1.19.78: the rounds a host grouped for other players, as this machine was told them. Its own box, its own
     // lifecycle: nothing here is a measurement and nothing here touches a capture row.
     private readonly ScanRoundEstimateInbox ScanEstimates = new ScanRoundEstimateInbox();
+    // 1.19.80: the penetration pair each peer stated for its own row. Its own box and its own lifecycle: nothing here is a
+    // measurement, nothing here can create a row, and nothing here is read by a counter or a score.
+    private readonly PenetrationReportInbox Penetrations = new PenetrationReportInbox();
     private readonly List<SquadPeer> Peers = new List<SquadPeer>();
     // The lookups the previous roster held, so a seat that changed hands is noticed and forgotten.
     private readonly List<ulong> Known = new List<ulong>();
@@ -287,6 +303,9 @@ internal sealed class SquadExchange
 
     internal bool HasSnapshot(ulong lookup) => Cache.Has(lookup);
     internal uint GenerationOf(ulong lookup) => Handshake.GenerationOf(lookup);
+    // 1.19.80: the highest counter this machine ever took *figures* from that sender, kept across the resets a lobby, a new
+    // expedition and a change of host perform. Read by the suite and by nothing in the display path.
+    internal uint FigureAnchorOf(ulong lookup) => Handshake.HighestOf(lookup);
 
     // A new expedition: every figure held for another player describes the run that just ended, and the run
     // counter moves so that a packet still in flight from it cannot land in the new one's counters.
@@ -296,6 +315,7 @@ internal sealed class SquadExchange
         // and what a peer said it applied here - go with the cached rows, the handshake and the probe.
         Receipts.Clear();
         ScanEstimates.Clear();
+        Penetrations.Clear();
         Cache.Clear();
         _squadTotal = null; _squadTotalPartial = false;
         Handshake.Reset();
@@ -321,6 +341,7 @@ internal sealed class SquadExchange
         // 1.19.77: the receipts describe the session that just ended, exactly like the rows and the handshakes above.
         Receipts.Clear();
         ScanEstimates.Clear();
+        Penetrations.Clear();
         Cache.Clear();
         _squadTotal = null; _squadTotalPartial = false;
         Handshake.Reset();
@@ -370,6 +391,9 @@ internal sealed class SquadExchange
             // hands, a lobby that ended or a seat that left empties it.
             if (Peers.Count > 0 && !ScanEstimates.Holds(master)) ScanEstimates.Clear();
             Cache.Clear();
+            // 1.19.80: a pair describes a row the previous authority's rows replaced, and the handshake is reset just below,
+            // so it is dropped with them rather than waiting for a row of the same lookup to come back.
+            Penetrations.Clear();
             _squadTotal = null; _squadTotalPartial = false;
             Handshake.Reset();
             Report("[DIAG] squad sync authority: this machine is " + (localIsMaster ? "the host" : "a client")
@@ -413,6 +437,8 @@ internal sealed class SquadExchange
             Receipts.Forget(lookup);
             // 1.19.78: a seat that left carries no grouping into the expedition either - a later occupant must not inherit it.
             ScanEstimates.Forget(lookup);
+            // 1.19.80: a pair describes one seat's own row, so it leaves with that seat.
+            Penetrations.Forget(lookup);
             removedCachedRow |= hadCachedRow;
             Report("[DIAG] squad roster departed: lookup=" + lookup + "; cachedRowRemoved="
                 + hadCachedRow.ToString().ToLowerInvariant() + "; handshake state removed.");
@@ -530,7 +556,7 @@ internal sealed class SquadExchange
         // 1.19.77: the row this machine sends is the row it draws for itself. A medical pack another machine applied to
         // this seat is this seat's own consumption, so it belongs on the row this machine owns - and the other clients,
         // which were not there when it was applied and run no native bracket for it, can only learn it from here. The
-        // receipt half is written into a *clone* (`CombatMerge.Project`), so the capture store keeps exactly what this
+        // receipt half is written into a *clone* (`CombatPlayer.Clone`), so the capture store keeps exactly what this
         // machine measured, and the split beside the row comes from the same clone, which is what keeps
         // `total == ammo + tool + medical` true for every pair this build sends.
         //
@@ -577,18 +603,93 @@ internal sealed class SquadExchange
                 // Every row this host measured, that peer's own included.
                 HostRows(measured, peer.Lookup, sends);
             }
-            // A host already sent this peer its own row in `HostRows`; a client sends no squad total, because only the
-            // host can add the four columns up and a share of a total this machine guessed at would be a lie printed as
-            // a percentage.
-            if (_localIsMaster || own == null) continue;
-            sends.Add(new SquadSend(SquadSendKind.Snapshot, peer.Lookup,
-                SyncProtocol.Capture(own, _primarySlot, _specialSlot, _classSlot, _meleeSlot, 0, false), _generation));
-            // 1.19.34: the split of this row's own pack use, beside it. Only the machine that owns the backpack can say
-            // which kind a pack was, so this is the one packet a peer may send for its own row and no other.
-            if (SyncProtocol.TryCaptureSupplyKinds(own, out SyncProtocol.SupplyKinds kinds))
-                sends.Add(SquadSend.OfSupplyKinds(peer.Lookup, kinds, _generation));
+            else if (own != null)
+            {
+                // A host already sent this peer its own row in `HostRows`; a client sends no squad total, because only the
+                // host can add the four columns up and a share of a total this machine guessed at would be a lie printed as
+                // a percentage.
+                sends.Add(new SquadSend(SquadSendKind.Snapshot, peer.Lookup,
+                    SyncProtocol.Capture(own, _primarySlot, _specialSlot, _classSlot, _meleeSlot, 0, false), _generation));
+                // 1.19.34: the split of this row's own pack use, beside it. Only the machine that owns the backpack can say
+                // which kind a pack was, so this is the one packet a peer may send for its own row and no other.
+                if (SyncProtocol.TryCaptureSupplyKinds(own, out SyncProtocol.SupplyKinds kinds))
+                    sends.Add(SquadSend.OfSupplyKinds(peer.Lookup, kinds, _generation));
+            }
+            // 1.19.80 (W4): this machine's own player's penetration pair follows the ordinary row it already sends that
+            // peer for its own seat - after `HostRows` on a host, after the own snapshot on a client - and is minted from
+            // that same projected row and the same slot selection (`CapturePairs` asks `SyncProtocol.SlotOf` for exactly
+            // the slots the snapshot above captured). It used to travel BEFORE the row, which a receiver holding no
+            // cached row for that seat yet had to refuse, so the first round and the round after a weapon swap dropped
+            // the pair; now the row has been sent first in the same order the receiver drains them. Only the machine
+            // that owns the row counts those pellets, so no relay can carry it; it is addressed only to a peer that
+            // proved it runs this build, and a row this machine did not have (`own == null`) sends no pair either.
+            //
+            // The run in the envelope is *that peer's* counter, the receipt's rule, because it is the only run the
+            // receiving side can fence against. The body names this machine's own run (`SenderRun`), which the receiver
+            // compares with the counter it already holds for this peer and never adopts.
+            if (own != null && Discovery.EvidenceOf(peer.Lookup) == SquadEvidence.Proven)
+            {
+                uint pairRun = GenerationOf(peer.Lookup);
+                if (pairRun != 0U && own.Total.PenetrationObserved && own.Total.PenetrationPellets > 0L
+                    && own.Total.PenetrationHits >= own.Total.PenetrationPellets
+                    && own.Total.PenetrationHits <= PenetrationReport.MaxFigure)
+                    sends.Add(SquadSend.OfPenetrationReport(peer.Lookup, CapturePairs(own, _local, _generation), pairRun));
+            }
         }
         return sends;
+    }
+
+    // 1.19.80: this machine's own pairs - the row total, plus one per firing slot that really carries a confirmed pair. The
+    // slots are the ones this exchange is configured with, and the weapon in each is chosen by `SyncProtocol.SlotOf` - the very
+    // function the snapshot beside it uses - so the pair and the row can never describe two different guns, and a row that
+    // swapped its primary mid-run reports the one it holds now rather than the first weapons the store happens to remember. A
+    // slot with no confirmed pair is left out entirely: an unknown weapon costs nothing instead of being folded into another
+    // weapon's figure. Only the configured primary and special slots carry a gear category in the row format; class and melee
+    // carry zero there, so the weapon id alone decides the match.
+    private PenetrationReport CapturePairs(CombatPlayer self, ulong owner, uint run)
+    {
+        var report = new PenetrationReport
+        {
+            Owner = owner, Hits = self.Total.PenetrationHits, Pellets = self.Total.PenetrationPellets,
+            SenderRun = run, Observed = 1,
+        };
+        for (int index = 0; index < PenetrationReport.MaxSlots && report.SlotCount < PenetrationReport.MaxSlots; index++)
+        {
+            int slotNumber = index == 0 ? _primarySlot : index == 1 ? _specialSlot : _classSlot;
+            WeaponCombatStats weapon = SyncProtocol.SlotOf(self, slotNumber);
+            if (weapon == null) continue;
+            PlayerCombatStats counters = weapon.Counters;
+            if (!counters.PenetrationObserved || counters.PenetrationPellets <= 0L) continue;
+            if (counters.PenetrationHits < counters.PenetrationPellets || counters.PenetrationHits > PenetrationReport.MaxFigure) continue;
+            var slot = new PenetrationSlot
+            {
+                Slot = (byte)slotNumber, Observed = 1, WeaponId = weapon.ArchetypeId,
+                GearCategory = slotNumber == _primarySlot || slotNumber == _specialSlot ? weapon.GearCategoryId : 0U,
+                Hits = counters.PenetrationHits, Pellets = counters.PenetrationPellets,
+            };
+            if (report.SlotCount == 0) report.Slot1 = slot;
+            else if (report.SlotCount == 1) report.Slot2 = slot;
+            else report.Slot3 = slot;
+            report.SlotCount++;
+        }
+        return report;
+    }
+
+    // 1.19.80 (W7): which weapon the row that peer's own machine stated in that same run holds in one slot, read from
+    // the exact same-side same-run snapshot `TryOwnRow` proved - never from the merged cache row, where a host's relayed
+    // old identity could stand in for this player's own. Asked by the configured slot number, so a profile whose primary
+    // is not slot 1 is matched by the same rule the snapshot used to fill that field.
+    private bool RowIdentity(in SyncSnapshot row, byte slot, out uint weaponId, out uint gearCategory)
+    {
+        weaponId = 0U;
+        gearCategory = 0U;
+        int number = slot;
+        if (number == _primarySlot) { weaponId = row.PrimaryArchetypeId; gearCategory = row.PrimaryGearCategory; }
+        else if (number == _specialSlot) { weaponId = row.SpecialArchetypeId; gearCategory = row.SpecialGearCategory; }
+        else if (number == _classSlot) { weaponId = row.ClassArchetypeId; }
+        else if (number == _meleeSlot) { weaponId = row.MeleeArchetypeId; }
+        else return false;
+        return (weaponId | gearCategory) != 0U;
     }
 
     // 1.19.77: this machine's own row as the other seats are told about it. When nothing was received from anybody it is
@@ -599,8 +700,7 @@ internal sealed class SquadExchange
     private CombatPlayer ProjectOwn(CombatPlayer own, long received)
     {
         if (own == null || received <= 0) return own;
-        CombatPlayer projected = CombatMerge.Project(own);
-        if (projected == null) return own;
+        CombatPlayer projected = own.Clone();
         if (Cache.TryGet(own.Lookup, out SyncSnapshot selfRow))
             CombatMerge.ApplyRemote(projected, selfRow, _primarySlot, _specialSlot, _classSlot, _meleeSlot, own.Lookup);
         MedicalReceiptLedger.Project(projected.Impact, received);
@@ -759,9 +859,11 @@ internal sealed class SquadExchange
         if (Discovery.NoteInbound(sender))
             Report("[DIAG] squad sync discovery: peer=" + sender + " proved it runs this build by sending this machine a hello;"
                 + " it may now be answered and sent to, without this machine having probed for it.");
-        Handshake.Heard(sender, now);
-        if (!Handshake.AcceptsFrom(sender, generation, now, out bool recovered))
+        if (!Handshake.AcceptsFrom(sender, generation, now, _generation, false, out bool recovered))
             return Refuse("hello", Handshake.DescribeStale(sender), sender, generation);
+        // 1.19.80: the same order here, so a refused hello cannot keep a peer's liveness - and with it the send path -
+        // fresh either.
+        Handshake.Heard(sender, now);
         ConfirmSenderRun(sender);
         // 1.19.35: one place does the cleanup a restart needs, because three packets can consume that recovery and all three must
         // leave the cache in the same state (`ForgetRestartedRun`).
@@ -792,10 +894,16 @@ internal sealed class SquadExchange
             // (`OnScanRoundEstimate`) - that is the fence that holds when the host merely advances without a recovery - and
             // this is the same fact seen from the other side, so no figure outlives the run that grouped it.
             ScanEstimates.Clear();
+            // 1.19.80: and so does every penetration pair a peer stated for its own row of that run.
+            Penetrations.Clear();
         }
         else
         {
             Cache.Remove(sender);
+            // 1.19.80 (W4): the penetration pair that peer stated for its own row was counted in the run it just
+            // restarted out of, so it leaves with the row it was printed beside; the restarted peer's own new pair
+            // is then taken in the new run instead of being refused as older than the one left behind.
+            Penetrations.Forget(sender);
             if (Cache.TryGetSquadTotal(out double remainingTotal, out bool remainingPartial))
             {
                 _squadTotal = remainingTotal;
@@ -824,7 +932,13 @@ internal sealed class SquadExchange
     private void ConfirmSenderRun(ulong sender)
     {
         uint confirmed = GenerationOf(sender);
-        if (confirmed != 0U) ScanEstimates.ForgetRunsExcept(sender, confirmed);
+        if (confirmed == 0U) return;
+        ScanEstimates.ForgetRunsExcept(sender, confirmed);
+        // 1.19.80 (W4): a penetration pair describes the run the peer's own machine stated it in. Once this machine
+        // holds that peer at a different run - it advanced, or a genuine rollback was taken at its word - the pair
+        // belongs to the run before and goes with it, so a restarted peer's own new pair is taken in its new run
+        // instead of being refused as older than the pair left behind.
+        if (Penetrations.TryGetRun(sender, out uint pairRun) && pairRun != confirmed) Penetrations.Forget(sender);
     }
 
     // A row from a peer. Who may speak for whom is decided from the roster and nothing else.
@@ -850,9 +964,11 @@ internal sealed class SquadExchange
         bool fromHost = peer.IsMaster || (sender == _master && sender != _local);
         if (!fromHost && snapshot.Owner != sender)
             return Refuse("snapshot", "a row about another player from a peer that is not the host", sender, generation);
-        Handshake.Heard(sender, now);
-        if (!Handshake.AcceptsFrom(sender, generation, now, out bool recovered))
+        if (!Handshake.AcceptsFrom(sender, generation, now, _generation, true, out bool recovered))
             return Refuse("snapshot", Handshake.DescribeStale(sender), sender, generation);
+        // 1.19.80: the fence decides first, the liveness note follows it - a row of a run this machine has left is not
+        // evidence that its sender may still be written to.
+        Handshake.Heard(sender, now);
         ConfirmSenderRun(sender);
         // 1.19.78: a row a host relays for another player may not claim that player's measurement. The bit is cleared
         // here, at the one door every received row passes through, so the only row that can say `ScanUsesMeasured` is the
@@ -916,9 +1032,11 @@ internal sealed class SquadExchange
             return Refuse("supply kinds", "the split does not add up to the total it claims", sender, generation);
         if (Discovery.NoteInbound(sender))
             Report("[DIAG] squad sync discovery: peer=" + sender + " proved it runs this build by sending this machine a split of a pack use.");
-        Handshake.Heard(sender, now);
-        if (!Handshake.AcceptsFrom(sender, generation, now, out bool recovered))
+        if (!Handshake.AcceptsFrom(sender, generation, now, _generation, true, out bool recovered))
             return Refuse("supply kinds", Handshake.DescribeStale(sender), sender, generation);
+        // 1.19.80: a refused packet is not evidence that its sender is alive for this machine's send path. The liveness
+        // note is written only once the fence has taken the packet, so a straggler cannot keep a peer's route warm.
+        Handshake.Heard(sender, now);
         ConfirmSenderRun(sender);
         if (recovered) ForgetRestartedRun(sender);
         if (!Cache.StoreSupplyKinds(kinds.Owner, generation, kinds, recovered, fromOwner, fromHost))
@@ -1086,6 +1204,69 @@ internal sealed class SquadExchange
     // (`Handshake.GenerationOf`), which is the number the receipt sent to it will name. Answering `0` - a seat whose own
     // packets have not been heard yet - still counts the pack, and `TryOutbound` will not spend it until the seat's
     // counter is known.
+    // 1.19.80 (W4): whether one cached row is the copy the owner's own machine stated. `SnapshotCache.Store` files a
+    // row under the host side whenever its sender is the roster's host (`OnSnapshot`'s `fromHost`), so a relay or a
+    // host's copy of another player's row lives on the other side of the same cache entry and can never answer for
+    // that player. The side is computed with exactly the rule `OnSnapshot` used for the owner's own packets.
+    private bool OwnCopySide(ulong owner)
+        => TryPeer(owner, out SquadPeer peer) && (peer.IsMaster || (owner == _master && owner != _local));
+
+    // True only when the cached row for that seat is the copy its own machine stated in exactly that run. A cache
+    // entry for the seat is not enough: it may hold only a host's relayed copy, or a copy from another run.
+    private bool HasOwnRow(ulong owner, uint run) => TryOwnRow(owner, run, out _);
+
+    // The exact same-side same-run row that peer's own machine stated for itself, read before any merge with a relayed
+    // host copy. Used both to admit a pair and to validate its slot identities against this same snapshot.
+    private bool TryOwnRow(ulong owner, uint run, out SyncSnapshot row)
+    {
+        row = default;
+        return run != 0U && Cache.TryGetFrom(owner, OwnCopySide(owner), run, out row);
+    }
+
+    // 1.19.80: one player's own penetration pair, stated by that player's machine and by no other.
+    //
+    // The door is deliberately the narrowest in this file, because the figure is a claim about a row this machine also draws.
+    // A pair is taken only when all of these hold:
+    //   * it is not this machine's own seat - that row is measured here, and a peer's copy of it is not a measurement;
+    //   * the sender is on this squad's roster and the body describes the sender itself, so no machine can state somebody
+    //     else's row;
+    //   * this machine holds the row that peer's own machine stated for itself in exactly the run the body names - a
+    //     pair never creates a row, and a relayed copy or another run's copy is not that row;
+    //   * the envelope names *this* machine's run, and the body names the sender's own run as this machine already heard it
+    //     from that peer's own packets. Both are comparisons: nothing here is adopted as a counter, so a pair can neither
+    //     establish, advance nor repair a handshake, and a pair minted in the sender's previous expedition cannot land in this
+    //     one;
+    //   * the pair moves forward (`PenetrationReportInbox.NoteReceived`), so an older, duplicated, reordered or
+    //     self-contradicting body adds nothing.
+    internal SquadDecision OnPenetrationReport(ulong sender, uint generation, in PenetrationReport report)
+    {
+        if (sender == 0UL || sender == _local)
+            return Refuse("penetration", "a pair from nobody, or an echo of this machine's own packet", sender, generation);
+        if (!TryPeer(sender, out _))
+            return Refuse("penetration", "the sender is not in this squad's roster", sender, generation);
+        if (report.Owner != sender)
+            return Refuse("penetration", "the pair describes a seat other than the one it came from, and a machine may state only its own row", sender, generation);
+        if (!report.IsUsable)
+            return Refuse("penetration", "the pair names nobody, carries no measurement, or says fewer enemies than hitting pellets", sender, generation);
+        if (generation != _generation)
+            return Refuse("penetration", "the pair names run " + generation + " while this machine is in run " + _generation
+                + ", so it described an expedition that is not this one", sender, generation);
+        if (!Handshake.GenerationKnown(sender))
+            return Refuse("penetration", "this machine has not heard that peer's own run counter yet, and a pair may not be the packet that establishes one", sender, generation);
+        if (report.SenderRun != GenerationOf(sender))
+            return Refuse("penetration", "the pair names run " + report.SenderRun + " of that peer while this machine already saw run "
+                + GenerationOf(sender) + " from it, so it was counted in an expedition of the peer's that is not this one", sender, generation);
+        // 1.19.80 (W4): holding any cached row for that seat is not proof either - the entry may hold only the host's
+        // relayed copy, or a copy from another run. The pair travels beside the row that peer's own machine stated for
+        // itself in that run, and only with that exact copy behind it is it taken.
+        if (!TryOwnRow(sender, report.SenderRun, out SyncSnapshot ownRow))
+            return Refuse("penetration", "this machine holds no row that peer itself stated in run " + report.SenderRun
+                + ", and a relayed row or another run's copy cannot stand in for it", sender, generation);
+        if (!Penetrations.NoteReceived(report,
+                (byte slot, out uint weaponId, out uint gearCategory) => RowIdentity(ownRow, slot, out weaponId, out gearCategory)))
+            return Refuse("penetration", "a pair this machine already holds at least as large, for that peer and this run", sender, generation);
+        return Accept("penetration", "the pair this peer stated for its own row is cached for display only; no counter, mark figure, supply total or score reads it", sender, generation);
+    }
     internal int NoteApplied(in PackApplyResult result, Func<ulong, MedicalReceiptTarget> target)
     {
         // 1.19.79: only this machine's own player may be named as the giver. `ApplyPackBot` runs the same native bracket
@@ -1102,6 +1283,10 @@ internal sealed class SquadExchange
     // For the headless suite and the display path: the rounds a host grouped for other players, as this machine was told
     // them. Display input only - no counter, mark figure, score or capture row reads it.
     public ScanRoundEstimateInbox ScanEstimateInbox => ScanEstimates;
+
+    // 1.19.80: the penetration pair each peer stated for its own row, as this machine was told it. Display input only - no
+    // counter, mark figure, supply total or score reads it, and no entry here can create a row.
+    public PenetrationReportInbox PenetrationInbox => Penetrations;
 
     // What the settlement board asks for one row: the rounds the squad's *current* host grouped for that player, or 0
     // when it grouped nothing, when this machine was told nothing, or when the only grouping it holds was formed by an
@@ -1158,6 +1343,32 @@ internal sealed class SquadExchange
     internal bool RoleIsMaster => _localIsMaster;
 
     // The two-argument form answers with this exchange's own record of the role, which is what `SetRoster` was last told.
+    // An explicitly scoped temporary for the in-level refresh: the rows inside it are valid ONLY until that
+    // refresh runs again. Anything that outlives a frame - a retained settlement, an outbound packet, a nested
+    // read - must keep calling `Project(...)`, which still returns its own detached copy. There is no global
+    // switch and no default-off branch: the caller either owns a frame or it does not.
+    internal sealed class ProjectionFrame
+    {
+        private readonly List<CombatPlayer> _owned = new List<CombatPlayer>(8);
+
+        internal ulong Generation { get; private set; }
+
+        internal void Begin() { Generation++; }
+
+        // The row object for slot `index`, created on first use and reused afterwards.
+        internal CombatPlayer Own(int index)
+        {
+            while (_owned.Count <= index) _owned.Add(null);
+            return _owned[index];
+        }
+
+        internal void Owned(int index, CombatPlayer row)
+        {
+            while (_owned.Count <= index) _owned.Add(null);
+            _owned[index] = row;
+        }
+    }
+
     internal List<CombatPlayer> Project(IReadOnlyList<CombatPlayer> measured, ulong local)
         => Project(measured, local, _localIsMaster);
 
@@ -1175,6 +1386,11 @@ internal sealed class SquadExchange
     // this exchange was configured with, the same one `Find(measured, _local)` uses) is the fallback for that and
     // nothing else: no row is admitted by it that the rule would otherwise have refused.
     internal List<CombatPlayer> Project(IReadOnlyList<CombatPlayer> measured, ulong local, bool localIsAuthority)
+        => Project(measured, local, localIsAuthority, null);
+
+    // `frame` is the in-level refresh's own scratch; null keeps the detached-copy contract every other caller
+    // relies on (retained settlements, outbound packets, nested reads).
+    internal List<CombatPlayer> Project(IReadOnlyList<CombatPlayer> measured, ulong local, bool localIsAuthority, ProjectionFrame frame)
     {
         ulong self = local != 0UL ? local : _local;
         var rows = new List<CombatPlayer>();
@@ -1183,7 +1399,10 @@ internal sealed class SquadExchange
             CombatPlayer capture = measured[index];
             if (capture == null) continue;
             if (!SquadRowEligibility.Draws(capture.Lookup == self, Cache.Has(capture.Lookup), localIsAuthority)) continue;
-            CombatPlayer display = CombatMerge.Project(capture);
+            CombatPlayer display = frame == null
+                ? capture.Clone()
+                : capture.CloneInto(frame.Own(rows.Count));
+            if (frame != null) frame.Owned(rows.Count, display);
             if (display != null) rows.Add(display);
         }
         foreach (ulong owner in Cache.Owners)
@@ -1208,6 +1427,10 @@ internal sealed class SquadExchange
         {
             if (Cache.TryGet(row.Lookup, out SyncSnapshot snapshot))
                 CombatMerge.ApplyRemote(row, snapshot, _primarySlot, _specialSlot, _classSlot, _meleeSlot, self);
+            // 1.19.80: the penetration pairs that peer stated for itself, written into this *projected* row and nowhere else.
+            // `row` is a clone (`CombatMerge.Project`), so the capture store, the wire and this machine's own row never see it;
+            // `row.Lookup != self` keeps the local row on its own measurement even if a peer echoed a copy of it.
+            if (row.Lookup != self) ApplyPenetration(row);
             // 1.19.34: the split sent beside that row. It fills in the kinds only where the pair the row now holds is exactly the
             // pair the split describes, so a row is never assembled out of two machines' counts; a row whose pair came from
             // somewhere else keeps its kinds unknown, which is what the cell prints as `?`. 1.19.35: the cache also checks that the
@@ -1219,6 +1442,37 @@ internal sealed class SquadExchange
         }
         return rows;
     }
+
+    // 1.19.80: the receiving half of the penetration pair, applied to a row this machine *draws* and to nothing else.
+    //
+    // Three refusals keep it honest:
+    //   * the row must not be this machine's own (checked by the caller) - that row prints what this machine measured;
+    //   * the pair must have been counted in the run this machine currently holds for that peer (`TryGetRun` against
+    //     `GenerationOf`), so an expedition that ended, or a handshake that a restart replaced, cannot lend yesterday's rate
+    //     to today's row;
+    //   * a slot is written only on the weapon that clone really holds there and under that identity (`TryGetSlot`), so a
+    //     weapon the peer no longer carries leaves its slot absent - the projection never invents a weapon to hang a pair on.
+    // A row that was never told anything keeps whatever its own machine measured, and a peer's total never overwrites this
+    // machine's own row because that row is skipped above.
+    private void ApplyPenetration(CombatPlayer row)
+    {
+        if (row == null || row.Lookup == 0UL) return;
+        if (!Penetrations.TryGetRun(row.Lookup, out uint run) || run != GenerationOf(row.Lookup)) return;
+        // 1.19.80 (W4): read-time check. The pair is printed only beside the row that player's own machine stated in
+        // that same run: a cache entry holding only the host's relayed copy, or a copy of another run, cannot stand
+        // in for it, and the peer's own newer row invalidates the pair the same way a confirmation does.
+        if (!HasOwnRow(row.Lookup, run)) return;
+        if (Penetrations.TryGet(row.Lookup, out long hits, out long pellets))
+            row.Total.RestorePenetration(hits, pellets, true);
+        foreach (WeaponCombatStats weapon in row.Weapons)
+        {
+            if (weapon == null) continue;
+            if (!Penetrations.TryGetSlot(row.Lookup, (byte)weapon.Slot, weapon.ArchetypeId, weapon.GearCategoryId,
+                    out long slotHits, out long slotPellets)) continue;
+            weapon.Counters.RestorePenetration(slotHits, slotPellets, true);
+        }
+    }
+
     private static bool Contains(List<CombatPlayer> rows, ulong lookup)
     {
         for (int index = 0; index < rows.Count; index++) if (rows[index].Lookup == lookup) return true;

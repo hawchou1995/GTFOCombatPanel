@@ -137,5 +137,12 @@ internal sealed class SettlementRows
         if (old > current || old == current && (previous.ShotsFired > next.ShotsFired ||
             previous.ShotsFired == next.ShotsFired && previous.Hits > next.Hits))
             next.RestoreAccuracy(previous.ShotsFired, previous.Hits, previous.WeakspotHits, previous.AccuracyObserved, previous.AccuracyEstimated);
+        // 穿透样本整块随行——分子只和它自己那次统计的分母配对，所以合并出来的行不会把一台机器的
+        // hits 接到另一台机器的 pellets 上（混代拼接）。两个都观测过时，数到的弹丸更多的那个赢，因为它才能
+        // 描述自己数过的那段；相等则保留本次运行已经落定的数字，规则和上面的胶枪三元组一致。没人观测过的行
+        // 保留它的"缺测"，不会被一个 0 顶掉。
+        if (previous.PenetrationObserved
+            && (!next.PenetrationObserved || previous.PenetrationPellets >= next.PenetrationPellets))
+            next.RestorePenetration(previous.PenetrationHits, previous.PenetrationPellets, true);
     }
 }

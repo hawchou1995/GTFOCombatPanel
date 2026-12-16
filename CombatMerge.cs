@@ -69,9 +69,12 @@ public static class CombatMerge
 
     // ---------------------------------------------------------------- display projection
 
-    // A throwaway copy of the local row. Everything the display path needs is copied; the capture store is
-    // never handed out, so a caller cannot write through it.
+    // 1.19.80: kept as the public entry the released builds exposed; it is the same clone the row itself owns, so a
+    // caller that still asks this door gets a display row and never a second copy of the merge rules.
     public static CombatPlayer Project(CombatPlayer local) => local == null ? null : local.Clone();
+
+    // The projection of a row lives on the row itself - `CombatPlayer.Clone` for callers that keep the rows,
+    // `CloneInto` for the one refresh that owns them - so there is no second door into the capture store here.
 
     // Merge one cached remote snapshot into a *projected* row. `localLookup` is this machine's own player, so
     // a row that belongs to this machine keeps the support classification this machine derived from its own
@@ -457,6 +460,26 @@ public sealed class SnapshotCache
         if (_rows.TryGetValue(owner, out Row row)) { snapshot = row.Snapshot; return true; }
         snapshot = default;
         return false;
+    }
+
+    // 1.19.80 (W4): one source's own copy at exactly that run counter, or nothing. A merged row says which fields won
+    // a fold, not which machine stated the row, so "this machine holds a row for that player" (`TryGet` / `Has`) cannot
+    // answer "the player's own machine sent this row in this run": a caller that needs that asks for the source's
+    // side and the generation together. `fromHost` is the same bit `Store` filed the row under (`OnSnapshot`'s
+    // `fromHost`: the roster's host, or the sender this roster names as host for its own rows).
+    public bool TryGetFrom(ulong owner, bool fromHost, uint generation, out SyncSnapshot snapshot)
+    {
+        snapshot = default;
+        if (owner == 0UL || !_rows.TryGetValue(owner, out Row row)) return false;
+        if (fromHost)
+        {
+            if (!row.HasHost || row.HostGeneration != generation) return false;
+            snapshot = row.HostSnapshot;
+            return true;
+        }
+        if (!row.HasPeer || row.PeerGeneration != generation) return false;
+        snapshot = row.PeerSnapshot;
+        return true;
     }
 
     // The newest squad total a host has described, if one has, and whether that total covers the whole

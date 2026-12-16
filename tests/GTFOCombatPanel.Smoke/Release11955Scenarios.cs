@@ -451,12 +451,12 @@ internal static class Release11955Scenarios
         // Keep the build identity synchronized across all four carriers. The number named here is deliberately the one
         // this build is cut from: the check exists so that a version bump has to touch every carrier, not so that it can
         // be left behind by the next one.
-        check(version == "1.19.79", "this release's carrier is its own patch number: " + version);
-        check(ProductionText(Path.Combine("Thunderstore", "manifest.json")).Contains("\"version_number\": \"1.19.79\""),
+        check(version == "1.19.81", "this release's carrier is its own patch number: " + version);
+        check(ProductionText(Path.Combine("Thunderstore", "manifest.json")).Contains("\"version_number\": \"1.19.81\""),
             "the manifest carries it");
-        check(ProductionText(Path.Combine("Thunderstore", "CHANGELOG.md")).Contains("## 1.19.79"),
+        check(ProductionText(Path.Combine("Thunderstore", "CHANGELOG.md")).Contains("## 1.19.81"),
             "the changelog has this build's own section");
-        check(ProductionText("README.md").Contains("源码版本为 **1.19.79**"),
+        check(ProductionText("README.md").Contains("源码版本为 **1.19.81**"),
             "and the README's current state names it");
     }
 

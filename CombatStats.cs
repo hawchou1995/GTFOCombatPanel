@@ -13,25 +13,90 @@ public enum PanelTextRole { Neutral, PlayerName }
 // One firing window; pellet IDs are local to this window, never shared across weapons.
 public sealed class ShotSample
 {
-    private readonly Dictionary<int, bool> _hits = new Dictionary<int, bool>();
+    // ---- 命中 / 弱点：滚动整数（等价于原先的逐弹字典，语义完全一致，但不再每颗分配） ----
+    private int _hitPellets;      // 已结束弹丸里有命中的颗数
+    private int _weakPellets;     // 已结束弹丸里有弱点击中的颗数
+    private bool _pelletHit;      // 当前弹丸是否已计命中
+    private bool _pelletWeak;     // 当前弹丸是否已计弱点
+
+    // ---- 穿透：首目标字段 + 可选额外集合（跨弹复用，单目标场景零额外分配） ----
+    private IntPtr _firstKey;     // 首个不同敌人
+    private List<IntPtr> _extra;  // 只在出现第 2 个不同敌人时才建；跨弹 Clear 复用
+    private int _keyCount;        // 当前弹丸的不同敌人数
+    private bool _pelletUnknown;  // 当前弹丸出现过目标不可读（一旦置位不清）
+    private int _settledHits;     // 已结束弹丸的 Σ 不同敌数
+    private int _settledUnknown;  // 已结束弹丸里缺测的颗数
+
     private int _pellet = -1;
     public int Fired { get; private set; }
     // Set when the pellet count came from ammunition consumed rather than from rays this build could
     // see: pellets per shot are unknown then, so the rate that follows is an estimate and says so.
     public bool Blind;
-    public int Hits => _hits.Count;
-    public int WeakspotHits
+
+    public int Hits => _hitPellets + (_pelletHit ? 1 : 0);
+    public int WeakspotHits => _weakPellets + (_pelletWeak ? 1 : 0);
+    /// <summary>有命中的弹丸数（= <see cref="Hits"/>）：穿透率的分母。</summary>
+    public int HitPellets => Hits;
+    /// <summary>Σ 每颗命中弹丸的不同敌人数：穿透率的分子（含尚未结算的当前弹丸）。</summary>
+    public int PenetrationEnemyCount => _settledHits + _keyCount;
+    /// <summary>这段样本里目标读不出来的命中弹丸数；&gt;0 时这一段整段不计入累计，已证实并累计的历史样本保留（不是整行作废）。</summary>
+    public int UnknownTargetPellets => _settledUnknown + (_pelletUnknown ? 1 : 0);
+
+    public void BeginPellet()
     {
-        get { int count = 0; foreach (bool weak in _hits.Values) if (weak) count++; return count; }
+        // 结算上一颗：只做整数累加与集合清空，不遍历任何容器。
+        if (_pelletHit)
+        {
+            _hitPellets++;
+            if (_pelletWeak) _weakPellets++;
+        }
+        _settledHits += _keyCount;
+        if (_pelletUnknown) _settledUnknown++;
+
+        _pelletHit = false;
+        _pelletWeak = false;
+        _keyCount = 0;
+        _pelletUnknown = false;
+        if (_extra != null) _extra.Clear();   // 复用缓冲，不重新分配
+        _pellet = Fired++;
     }
-    public void BeginPellet() { _pellet = Fired++; }
-    public void Contact(bool weakspot)
+
+    public void Contact(bool weakspot) { Contact(weakspot, IntPtr.Zero); }
+
+    public void Contact(bool weakspot, IntPtr enemyKey)
     {
         // No pellet was opened for this contact, so it cannot be pinned to a shot: drop it. Only the
         // firing window that owns the contact may open one on its behalf (CombatTracker.OnEnemyLimbHit).
         if (_pellet < 0) return;
-        _hits.TryGetValue(_pellet, out bool previous);
-        _hits[_pellet] = previous || weakspot;
+
+        _pelletHit = true;
+        if (weakspot) _pelletWeak = true;
+
+        if (enemyKey == IntPtr.Zero)
+        {
+            // 目标读不出来：这颗弹丸记缺测。已经记过的缺测不会被后来的可读回调抹掉。
+            _pelletUnknown = true;
+            return;
+        }
+
+        if (_keyCount == 0)
+        {
+            _firstKey = enemyKey;
+            _keyCount = 1;
+            return;
+        }
+        if (enemyKey == _firstKey) return;
+        if (_extra != null)
+        {
+            for (int i = 0; i < _extra.Count; i++)
+            {
+                if (_extra[i] == enemyKey) return;
+            }
+        }
+        // 第 2 个（及以后）不同敌人：才懒建集合；之后按需增长，不再有人为上限。
+        if (_extra == null) _extra = new List<IntPtr>(4);
+        _extra.Add(enemyKey);
+        _keyCount = 1 + _extra.Count;
     }
 }
 
@@ -66,6 +131,27 @@ public sealed class PlayerCombatStats
         Hits = Adjust(Hits, hits);
         WeakspotHits = Math.Min(Adjust(WeakspotHits, weak), Hits);
         AccuracyObserved = true; AccuracyEstimated |= estimated;
+    }
+
+    // 穿透率：分子 = Σ 每颗命中弹丸命中过的不同敌人数；分母 = 有命中的弹丸数。
+    // 一对可直接被同步读取/写入的累计值；现有同步协议与版本不动。
+    public long PenetrationHits { get; private set; }
+    public long PenetrationPellets { get; private set; }
+    public bool PenetrationObserved { get; private set; }
+
+    public void AddPenetration(long hits, long pellets)
+    {
+        if (hits < 0 || pellets < 0 || hits < pellets) throw new ArgumentOutOfRangeException(nameof(hits));
+        PenetrationHits = Add(PenetrationHits, hits);
+        PenetrationPellets = Add(PenetrationPellets, pellets);
+        PenetrationObserved = true;
+    }
+
+    public void RestorePenetration(long hits, long pellets, bool observed)
+    {
+        PenetrationHits = hits < 0 ? 0 : hits;
+        PenetrationPellets = pellets < 0 ? 0 : pellets;
+        PenetrationObserved = observed;
     }
 
     // Overwrite rather than accumulate. A snapshot from the host is the whole truth about that player
@@ -131,6 +217,7 @@ public sealed class PlayerCombatStats
     {
         if (other == null) return;
         RestoreAccuracy(other.ShotsFired, other.Hits, other.WeakspotHits, other.AccuracyObserved, other.AccuracyEstimated);
+        RestorePenetration(other.PenetrationHits, other.PenetrationPellets, other.PenetrationObserved);
         RestoreEnemyDamage(other.EnemyDamage, other.EnemyDamageObserved, other.EnemyDamageEstimated);
         RestoreFriendlyFireDamage(other.FriendlyFireDamage, other.FriendlyFireObserved, other.FriendlyFireEstimated);
         SquadDamageEstimated = other.SquadDamageEstimated;
@@ -319,21 +406,51 @@ public sealed class CombatPlayer
     }
     // A display projection of this row: the local measurement copied out, so the remote figures can be
     // merged into it without a single write landing on the row the mod keeps capturing into.
-    public CombatPlayer Clone()
+    //
+    // `target` may be an instance the display path already owns, and is reused only when it provably describes
+    // this player in exactly this shape; anything else allocates a detached row and returns that. `Clone()` is
+    // the same body with no target, so the two can never disagree about what a row contains.
+    public CombatPlayer Clone() => CloneInto(null);
+
+    public CombatPlayer CloneInto(CombatPlayer target)
     {
-        var copy = new CombatPlayer(Lookup)
-        {
-            DisplaySlot = DisplaySlot, Name = Name,
-            StatisticsAvailable = StatisticsAvailable, SupportRole = SupportRole
-        };
-        copy.Total.CopyFrom(Total);
-        copy.Impact.CopyFrom(Impact);
+        if (!ShapeMatches(target)) target = null;
+        CombatPlayer row = target ?? new CombatPlayer(Lookup);
+        row.DisplaySlot = DisplaySlot;
+        row.Name = Name;
+        row.StatisticsAvailable = StatisticsAvailable;
+        row.SupportRole = SupportRole;
+        row.Total.CopyFrom(Total);
+        row.Impact.CopyFrom(Impact);
+        // On a reused row every pair below already carries the same name, authority and category - that is what
+        // `ShapeMatches` proved - so `Weapon` fills in nothing but the counters.
         foreach (WeaponCombatStats weapon in _weapons.Values)
         {
-            WeaponCombatStats target = copy.Weapon(weapon.Slot, weapon.ArchetypeId, weapon.Name, weapon.GearCategoryId, weapon.NameAuthoritative);
-            weapon.CopyInto(target);
+            WeaponCombatStats into = row.Weapon(weapon.Slot, weapon.ArchetypeId, weapon.Name, weapon.GearCategoryId, weapon.NameAuthoritative);
+            weapon.CopyInto(into);
         }
-        return copy;
+        return row;
+    }
+
+    // Whether `target` is this same player in exactly the shape this row has now. `Lookup` is read-only, so a row
+    // belonging to somebody else can never be re-paired - it would print another player's history under this
+    // player's name. The weapon set must match too, on the three fields a projection can move while slot and
+    // archetype id stay put: `SetName` refuses to lower an authority flag and `Weapon` only overwrites a non-zero
+    // category, so a stale value would survive the copy and print a name the row never measured.
+    private bool ShapeMatches(CombatPlayer target)
+    {
+        if (target == null || ReferenceEquals(target, this)) return false;
+        if (target.Lookup != Lookup) return false;
+        if (target._weapons.Count != _weapons.Count) return false;
+        foreach (WeaponCombatStats weapon in _weapons.Values)
+        {
+            if (!target._weapons.TryGetValue((weapon.Slot, weapon.ArchetypeId), out WeaponCombatStats existing)) return false;
+            if (existing == null) return false;
+            if (existing.GearCategoryId != weapon.GearCategoryId) return false;
+            if (existing.NameAuthoritative != weapon.NameAuthoritative) return false;
+            if (!string.Equals(existing.Name, weapon.Name, StringComparison.Ordinal)) return false;
+        }
+        return true;
     }
     // A projection can combine a missing total with real per-weapon rows from another source.
     // Their sum is a known lower bound, not a new damage event and not an exact squad total.
@@ -440,8 +557,9 @@ public static class CombatStatsFormatter
     };
     public static PanelTextRole TextRoleFor(PanelColumn column) => column == PanelColumn.PlayerName ? PanelTextRole.PlayerName : PanelTextRole.Neutral;
     public static bool IsRightAligned(PanelColumn column) => true;
-    // A Steam name may carry TextMeshPro markup. With rich text disabled, an unhandled tag prints itself.
-    // Strip recognised markup before cutting to six visible text elements.
+    // A Steam name may carry TextMeshPro markup: "<#fa0>\"<#0ff>Brav0<#f00>\"" is a real one, read from a live
+    // session's log. The table draws with rich text switched off, so an unhandled tag prints itself and the six
+    // element cut of that name was the literal "<#fa0>". Strip recognised markup first, then cut the visible text.
     private static readonly string[] RichTextTags =
     {
         "color", "b", "i", "u", "s", "smallcaps", "uppercase", "lowercase", "size", "sprite", "align", "indent",
@@ -601,6 +719,19 @@ public static class CombatStatsFormatter
     private static string EstimateMark(PlayerCombatStats stats) => stats != null && stats.AccuracyEstimated ? "~" : string.Empty;
     public static string AccuracyText(PlayerCombatStats stats)
         => stats != null && stats.AccuracyObserved ? EstimateMark(stats) + FormatPercent(stats.Hits, stats.ShotsFired) : "—";
+    /// <summary>穿透率：每颗命中弹丸平均命中不同敌数（1.50× 这类紧凑表示）；无数据一律 —。</summary>
+    public static string PenetrationText(PlayerCombatStats stats)
+        => stats != null
+            ? PenetrationText(stats.PenetrationHits, stats.PenetrationPellets, stats.PenetrationObserved)
+            : "—";
+    /// <summary>
+    /// 同一套格式规则的裸分数版本，给没有 <see cref="PlayerCombatStats"/> 对象的调用方用
+    /// （局外结算的总计穿透率就是这样一个数字对）。未观测或分母为 0 一律 —，绝不拿 0 / 伤害次数顶替。
+    /// </summary>
+    public static string PenetrationText(long hits, long pellets, bool observed)
+        => observed && pellets > 0 && hits >= 0
+            ? (hits / (double)pellets).ToString("0.00×", CultureInfo.InvariantCulture)
+            : "—";
     public static string WeakspotText(PlayerCombatStats stats)
         => stats != null && stats.AccuracyObserved ? EstimateMark(stats) + FormatPercent(stats.WeakspotHits, stats.Hits) : "—";
     public static string[] Fields(PlayerCombatStats stats, PanelColumn column, double? squadDamage = null)
@@ -615,17 +746,23 @@ public static class CombatStatsFormatter
             default: return new[] { string.Empty };
         }
     }
+
+    // HUD 专用取数：弹丸列按需一次构造 3 或 4 栏（含穿透率），不再先造三元组再扩容复制；其余列仍走 Fields。
+    // 原 Fields / Compose / ProjectileFields 语义不变。
+    public static string[] HudFields(PlayerCombatStats stats, PanelColumn column, double? squadDamage = null)
+        => column == PanelColumn.Projectiles ? Projectiles(stats, PenetrationText(stats)) : Fields(stats, column, squadDamage);
     public static string FriendlyFireText(PlayerCombatStats stats) => DamageText(stats, true);
-    public static string[] ProjectileFields(PlayerCombatStats stats)
+    private static string[] Projectiles(PlayerCombatStats stats, string penetration)
     {
-        if (stats == null || !stats.AccuracyObserved) return new[] { "—" };
-        return new[]
-        {
-            EstimateMark(stats) + stats.ShotsFired.ToString(CultureInfo.InvariantCulture),
-            stats.Hits.ToString(CultureInfo.InvariantCulture),
-            stats.WeakspotHits.ToString(CultureInfo.InvariantCulture)
-        };
+        bool unobserved = stats == null || !stats.AccuracyObserved;
+        string shots = unobserved ? "—" : EstimateMark(stats) + stats.ShotsFired.ToString(CultureInfo.InvariantCulture);
+        string hits = unobserved ? null : stats.Hits.ToString(CultureInfo.InvariantCulture);
+        string weak = unobserved ? null : stats.WeakspotHits.ToString(CultureInfo.InvariantCulture);
+        return penetration == null
+            ? (unobserved ? new[] { shots } : new[] { shots, hits, weak })
+            : (unobserved ? new[] { shots, penetration } : new[] { shots, hits, weak, penetration });
     }
+    public static string[] ProjectileFields(PlayerCombatStats stats) => Projectiles(stats, null);
     public static string ProjectilesText(PlayerCombatStats stats) => string.Join(Separator, ProjectileFields(stats));
     public static string Value(PlayerCombatStats stats, PanelColumn column, double? squadDamage = null)
         => column == PanelColumn.PlayerName ? string.Empty : string.Join(Separator, Fields(stats, column, squadDamage));

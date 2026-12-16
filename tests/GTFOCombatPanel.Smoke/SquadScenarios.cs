@@ -113,10 +113,10 @@ internal static partial class Program
 
         // ---------------------------------------------------------------- B4: idempotence and no feed-back
         SyncSnapshot hostRowForA = SyncProtocol.Capture(host.Row(0x20UL), 0, 1, 2, 3, 900, true);
-        CombatPlayer applied = CombatMerge.Project(clientA.Row(0x20UL));
+        CombatPlayer applied = clientA.Row(0x20UL).Clone();
         for (int again = 0; again < 10; again++)
             CombatMerge.ApplyRemote(applied, hostRowForA, 0, 1, 2, 3, clientA.Lookup);
-        CombatPlayer once = CombatMerge.Project(clientA.Row(0x20UL));
+        CombatPlayer once = clientA.Row(0x20UL).Clone();
         CombatMerge.ApplyRemote(once, hostRowForA, 0, 1, 2, 3, clientA.Lookup);
         Check(SyncProtocol.Encode(SyncProtocol.Capture(applied, 0, 1, 2, 3, 0, false))
             .SequenceEqual(SyncProtocol.Encode(SyncProtocol.Capture(once, 0, 1, 2, 3, 0, false))),

@@ -72,16 +72,25 @@ internal static class CombatTracker
     // holds one of the four columns, so it prints the total a host that runs this mod told it and a
     // dash when no such host has spoken - never a share of a total this machine guessed at from the
     // health the enemies happened to lose on their way past it.
-    internal static double? SquadEnemyDamage
+    // `rows` is the squad list the caller has ALREADY projected, from the full roster and before any sort or
+    // truncation: the HUD reads it once per refresh and divides by exactly the denominator it drew from.
+    // Reading it here instead of projecting again is the point - a second `DisplayRows()` was a second full
+    // projection on every refresh.
+    internal static double? SquadEnemyDamageOf(IReadOnlyList<CombatPlayer> rows)
     {
-        get
+        // The denominator is read off the rows this refresh already projected: asking `SquadTotal` here would
+        // project the whole roster a second time, on the client path that has the fewest rows to project.
+        if (!SNet.IsMaster) return CombatSync.SquadTotalOf(rows);
+        double total = 0;
+        for (int index = 0; index < rows.Count; index++)
         {
-            if (!SNet.IsMaster) return CombatSync.SquadTotal;
-            double total = 0;
-            foreach (var player in CombatSync.DisplayRows()) total += Math.Max(0, player.Total.EnemyDamage);
-            return total;
+            CombatPlayer player = rows[index];
+            if (player?.Total != null) total += Math.Max(0, player.Total.EnemyDamage);
         }
+        return total;
     }
+
+    internal static double? SquadEnemyDamage => SquadEnemyDamageOf(CombatSync.DisplayRows());
     internal static void ObserveState(eGameStateName state)
     {
         bool results = state == eGameStateName.ExpeditionSuccess || state == eGameStateName.ExpeditionFail;
@@ -318,6 +327,20 @@ internal static class CombatTracker
 #endif
         }
         else capture.Player.RecordAccuracy(capture.Entry, fired, hits, weak, blind);
+        // 穿透率：一段样本里只要有一颗命中弹丸的目标读不出来，这一段就整段不进累计（分子分母都不加），
+        // 也不拿伤害次数/现有 Hits 去猜；此前已经证实并累计的历史样本保留，不会被这一段抹掉。
+        {
+            int penPellets = Math.Min(capture.Sample.HitPellets, fired);
+            int penHits = capture.Sample.PenetrationEnemyCount;
+            if (capture.Sample.UnknownTargetPellets == 0 && penPellets > 0 && penHits >= penPellets)
+            {
+                capture.Player.Total.AddPenetration(penHits, penPellets);
+                // 同一段样本也记在"这一把枪这一行"上，局外结算的主/副各自穿透率就来自这里。
+                // 枪与槽位是同一个对象（`capture.Entry` 是这一发真正开枪的那一行），所以换装之后新枪从 0 起算、
+                // 旧枪保留它自己那段，两支数字永远不会被拼在一起。
+                capture.Entry.Counters.AddPenetration(penHits, penPellets);
+            }
+        }
         // Every shot counted here is the attack under way, so an explosion that follows it has something to
         // be attributed to: the blast payload names nobody, and without this the blow is dropped entirely -
         // which is exactly what happened to a 19.3-point explosion in the field.
@@ -343,7 +366,20 @@ internal static class CombatTracker
         // proof that the shot happened, so its first contact opens the pellet that the ray which fired
         // it never got to open; later contacts fold into it exactly as they do for a seen pellet.
         if (ActiveFire.Sample.Fired == 0) ActiveFire.Sample.BeginPellet();
-        ActiveFire.Sample.Contact(limb.m_type == eLimbDamageType.Weakspot);
+        ActiveFire.Sample.Contact(limb.m_type == eLimbDamageType.Weakspot, EnemyKeyOf(limb));
+    /// <summary>
+    /// 这次命中的"敌人键"——用它把同一颗弹丸的多次接触按敌人去重（同一敌不同肢体同键）。
+    /// 读不出来返回 <see cref="IntPtr.Zero"/>（该弹丸记 unknown，不参与比值），绝不猜。
+    /// </summary>
+    static IntPtr EnemyKeyOf(Dam_EnemyDamageLimb limb)
+    {
+        try
+        {
+            var b = limb?.m_base;
+            return b != null ? b.Pointer : IntPtr.Zero;
+        }
+        catch { return IntPtr.Zero; }
+    }
     }
     internal static void OnRemoteSync(PlayerInventorySynced inventory)
     {

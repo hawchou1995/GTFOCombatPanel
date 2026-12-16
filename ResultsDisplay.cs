@@ -2113,11 +2113,6 @@ internal static class ResultsDisplay
     private static Color ChromeColor(ResultInk ink, float opacity)
         => new Color(ink.R, ink.G, ink.B, ink.A * (float.IsFinite(opacity) ? Mathf.Clamp01(opacity) : 1f));
 
-    private static string ChromeHex(ResultInk ink)
-        => "#" + Mathf.RoundToInt(Mathf.Clamp01(ink.R) * 255f).ToString("X2")
-             + Mathf.RoundToInt(Mathf.Clamp01(ink.G) * 255f).ToString("X2")
-             + Mathf.RoundToInt(Mathf.Clamp01(ink.B) * 255f).ToString("X2");
-
     private static string ChromeRect(LayoutRect rect)
         => rect.Width > 0f && rect.Height > 0f
             ? "(" + rect.X.ToString("0") + "," + rect.Y.ToString("0") + "," + rect.Width.ToString("0") + "x" + rect.Height.ToString("0") + ")"

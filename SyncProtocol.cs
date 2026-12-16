@@ -214,6 +214,12 @@ public static class SyncProtocol
     // receipt counts medical packs this machine applied, while this message carries a grouping of marks only the host
     // that received the confirmations can have formed.
     public const ushort KindScanRoundEstimate = 5;
+    // 1.19.80 (task E): one player's own penetration pair - the enemies its hitting pellets passed through, over the
+    // pellets that hit at all - sent beside that player's own row. Kind 6 is not kind 5: a grouping counts scan rounds a
+    // host formed for somebody else, while this pair is stated by the machine that owns the row and by no other. A peer
+    // that knows kinds 1-5 and not this one reads the header, answers `Unknown` and consumes it, so no existing packet
+    // changes shape, meaning or version.
+    public const ushort KindPenetrationReport = 6;
     // The snapshot is all primitives, so it goes on the wire as the bytes it already is. Its size is
     // asserted in the smoke suite, and every packet carries that size as a length, so a build that added
     // a member can never be read as though it had not.
@@ -376,6 +382,36 @@ public static class SyncProtocol
         if (buffer == null || count != ScanRoundEstimateSize || offset < 0 || buffer.Length - offset < ScanRoundEstimateSize) return false;
         estimate = MemoryMarshal.Read<ScanRoundEstimate>(buffer.AsSpan(offset, ScanRoundEstimateSize));
         return estimate.IsUsable;
+    }
+
+    // ---------------------------------------------------------------- 1.19.80: one player's own penetration pair
+
+    // The enemies one player's hitting pellets passed through, over that player's pellets that hit at all, as that
+    // player's own machine counted them (`PenetrationReport`). It travels in its own packet of this envelope for the
+    // reason kinds 3, 4 and 5 do: this build's rows are read at an exact length, so a member appended to `SyncSnapshot` -
+    // or a version bump - would make every packet of this build unreadable to a peer that speaks the row format.
+    //
+    // The block is self-checking, and the pair has an invariant the sending side already maintains: a pellet that hits
+    // passes through one enemy or more, so there are never fewer enemies than hitting pellets. A body that names nobody,
+    // carries no measurement, or breaks that invariant is refused at both ends - an absence is never sent as a figure.
+    public static int PenetrationReportSize => Marshal.SizeOf<PenetrationReport>();
+
+    public static byte[] EncodePenetrationReport(in PenetrationReport report)
+    {
+        var bytes = new byte[PenetrationReportSize];
+        var copy = report;
+        MemoryMarshal.Write(bytes, ref copy);
+        return bytes;
+    }
+
+    // Exact length, and the block has to be usable before it is handed on: a body that decodes into a pair this build
+    // would refuse is a build that disagrees with itself, not a ratio to print.
+    public static bool DecodePenetrationReport(byte[] buffer, int offset, int count, out PenetrationReport report)
+    {
+        report = default;
+        if (buffer == null || count != PenetrationReportSize || offset < 0 || buffer.Length - offset < PenetrationReportSize) return false;
+        report = MemoryMarshal.Read<PenetrationReport>(buffer.AsSpan(offset, PenetrationReportSize));
+        return report.IsUsable;
     }
 
     // ---------------------------------------------------------------- names
@@ -1079,7 +1115,7 @@ public static class SyncProtocol
         return (flags & (uint)estimated) == 0 ? 2 : 1;
     }
 
-    private static WeaponCombatStats SlotOf(CombatPlayer player, int slot)
+    internal static WeaponCombatStats SlotOf(CombatPlayer player, int slot)
     {
         WeaponCombatStats found = null;
         foreach (WeaponCombatStats weapon in player.Weapons)

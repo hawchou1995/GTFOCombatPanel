@@ -453,6 +453,12 @@ public sealed class ImpactInput
     public double FriendlyFireDamage;
     public long ShotsFired, Hits, WeakspotHits;
     public bool AccuracyEstimated;
+    // 这名玩家自己的穿透样本（每颗命中弹丸平均命中不同敌数），按原始分子分母带过来。局外结算的总计
+    // 一栏读这三个字段：hits 是"命中弹丸命中的不同敌数之和"，pellets 是"命中的弹丸数"，比值才是那个 ×。
+    // 两者永远是一段样本的两个部分，所以合并、克隆、结算缓存都整块搬运，绝不各自取最大。
+    // `PenetrationObserved` 为 false 表示这台机器没读到过可信的一段（含读不出目标），显示 — 而不是 0。
+    public long PenetrationHits, PenetrationPellets;
+    public bool PenetrationObserved;
     // 1.19.62: the host's estimate of how many scan rounds this player's confirmed marks came in, for a row that
     // has no measured activation figure of its own. It is display input only, and it is deliberately *not* a field
     // of `ImpactCounters`: it never enters a snapshot, a merge, a settlement cache or a score, so no packet, no
@@ -537,6 +543,14 @@ public sealed class ImpactInput
             note.Shots = counters.ShotsFired > 0 || counters.Hits <= 0 ? (long?)counters.ShotsFired : null;
             note.AccuracyEstimated = counters.AccuracyEstimated;
         }
+        // 一行枪自己的穿透样本，和上面那三个命中数字一样按"这一行观测到了什么"来写。没观测到就
+        // 什么都不写，读者拿到的是一组 null + false，不是一个 0 的假测量。
+        if (counters.PenetrationObserved)
+        {
+            note.PenetrationHits = counters.PenetrationHits;
+            note.PenetrationPellets = counters.PenetrationPellets;
+            note.PenetrationObserved = true;
+        }
         return note;
     }
     public static ImpactInput From(string name, PlayerCombatStats combat, ImpactCounters counters, bool support,
@@ -561,6 +575,10 @@ public sealed class ImpactInput
             input.Hits = combat.Hits;
             input.WeakspotHits = combat.WeakspotHits;
             input.AccuracyEstimated = combat.AccuracyEstimated;
+            // 总计穿透率读的是这名玩家的 `Total`，和局内表格、HUD 是同一个数；没有可信样本时保留缺测。
+            input.PenetrationHits = combat.PenetrationHits;
+            input.PenetrationPellets = combat.PenetrationPellets;
+            input.PenetrationObserved = combat.PenetrationObserved;
         }
         return input;
     }
@@ -586,6 +604,10 @@ public sealed class SlotWeapon
     public bool DamageEstimated;
     public long? Shots, Hits, Weakspots;
     public bool AccuracyEstimated;
+    // 这一行自己的穿透样本。三件一起才有意义，所以未观测时三件都是空的（`PenetrationObserved` false），
+    // 而不是一堆 0；`Shown` 的那一行就是槽位单元格上画的那个 ×。
+    public long? PenetrationHits, PenetrationPellets;
+    public bool PenetrationObserved;
 }
 // One player's evaluated row: what they scored, where they placed, and which metric earned them
 // their sentence.

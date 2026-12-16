@@ -5,6 +5,7 @@ namespace Il2CppInterop.Runtime.InteropTypes
 {
     public class Il2CppObjectBase
     {
+        public IntPtr Pointer { get; set; }
         public T TryCast<T>() where T : class => this as T;
     }
 }

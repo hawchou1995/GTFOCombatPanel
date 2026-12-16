@@ -861,11 +861,12 @@ internal static partial class Program
         // The merged statistic rows of a weapon, and the damage share they carry.
         Check(board.Joined(8, 1) == "100.0 / 66.7%", "the primary's damage row carries its share of the squad's damage");
         Check(board.Joined(9, 1) == "80.0% / 25.0%", "the primary's hit and weakspot rates sit side by side");
-        Check(board.Joined(10, 1) == "10 / 8 / 2", "the primary's pellet triple sits side by side");
+        // 三个弹丸数字之后紧跟穿透率：这个 fixture 没观测到可信的弹丸目标，所以第四栏是 —，不是 0。
+        Check(board.Joined(10, 1) == "10 / 8 / 2 / —", "the primary's pellet triple sits side by side, pierce rate after it");
         var armedInput = new ImpactInput { Name = "Armed", Primary = new PlayerCombatStats() };
         var armedBoard = ImpactBoard.Build(ImpactScoring.Evaluate(new[] { armedInput }, ImpactScoring.DefaultWeights, 1.0, 1.0), false, true);
         Check(armedBoard.Joined(8, 1) == "0.0 / —", "a weapon with no damage prints a real zero and a dash for the share");
-        Check(armedBoard.Joined(10, 1) == "—", "a weapon that never fired shows one dash for its pellet triple");
+        Check(armedBoard.Joined(10, 1) == "— / —", "a weapon that never fired shows a dash for its pellets and for its pierce rate");
         Check(ImpactBoard.RateText(new ImpactInput { Hits = 8, ShotsFired = 10, WeakspotHits = 2 }, true) == "25.0%", "the weakspot rate is weakspot hits over hits");
         Check(ImpactBoard.RateText(new ImpactInput { Hits = 8, ShotsFired = 10 }, false) == "80.0%", "the hit rate is hits over fired pellets");
         Check(ImpactBoard.RateText(new ImpactInput(), false) == "—", "an untouched weapon shows a dash, not a fabricated zero");
@@ -1430,7 +1431,7 @@ internal static partial class Program
         Check(!exactSnap.Has(SyncFlags.EnemyDamageObserved), "a client's own snapshot never fabricates the damage it cannot know");
         // Apply through a projection: the measured row is never written, so re-applying the same
         // snapshot cannot stack a second copy on it.
-        var hostProjection = CombatMerge.Project(clientRowOnHost);
+        var hostProjection = clientRowOnHost.Clone();
         CombatMerge.ApplyRemote(hostProjection, exactSnap, 0, 1, 2, 3, 0x99UL);
         Check(Math.Abs(hostProjection.Total.EnemyDamage - 700) < 0.01, "an unobserved client damage row never erases the host's own measurement");
         Check(hostProjection.Total.ShotsFired == 42 && hostProjection.Total.Hits == 30 && hostProjection.Total.WeakspotHits == 8, "the client's exact rate replaces the host's estimated one");
@@ -1446,7 +1447,7 @@ internal static partial class Program
         exactLocal.Total.AddAccuracy(50, 40, 10);
         var estimateFromPeer = new CombatPlayer(0xA1UL);
         estimateFromPeer.Total.AddAccuracy(60, 45, 12, true);
-        var exactProjection = CombatMerge.Project(exactLocal);
+        var exactProjection = exactLocal.Clone();
         CombatMerge.ApplyRemote(exactProjection, SyncProtocol.Capture(estimateFromPeer, 0, 1, 2, 3, 0, false), 0, 1, 2, 3, 0xA1UL);
         Check(exactProjection.Total.ShotsFired == 50 && exactProjection.Total.Hits == 40 && !exactProjection.Total.AccuracyEstimated, "a locally exact rate survives a peer's estimated one when the row is projected");
 
@@ -1455,7 +1456,7 @@ internal static partial class Program
         var peerOnClient = new CombatPlayer(0x77UL);
         peerOnClient.Total.AddEnemyDamage(300, true);
         SyncSnapshot hostRow = SyncProtocol.Capture(host, 0, 1, 2, 3, 4321.0, true);
-        var clientProjection = CombatMerge.Project(peerOnClient);
+        var clientProjection = peerOnClient.Clone();
         CombatMerge.ApplyRemote(clientProjection, hostRow, 0, 1, 2, 3, 0x77UL);
         Check(Math.Abs(clientProjection.Total.EnemyDamage - 1234.5) < 0.01, "the host's observed damage replaces a client's local estimate");
         Check(clientProjection.Total.ShotsFired == 100 && clientProjection.Total.Hits == 60, "the host's row fills a client's empty rate");
@@ -1464,7 +1465,7 @@ internal static partial class Program
         var untouched = new CombatPlayer(0x88UL);
         untouched.Total.AddEnemyDamage(50);
         SyncSnapshot emptyRow = SyncProtocol.Capture(new CombatPlayer(0x88UL), 0, 1, 2, 3, 0, false);
-        var untouchedProjection = CombatMerge.Project(untouched);
+        var untouchedProjection = untouched.Clone();
         CombatMerge.ApplyRemote(untouchedProjection, emptyRow, 0, 1, 2, 3, 0x88UL);
         Check(Math.Abs(untouchedProjection.Total.EnemyDamage - 50) < 0.01 && untouchedProjection.Total.EnemyDamageObserved, "an all-unobserved snapshot leaves a local observation standing");
 
@@ -2371,7 +2372,22 @@ internal static partial class Program
         Release11977Scenarios.RunInto(Check);
         Console.WriteLine("---- 1.19.79: a modded host's application reaches the seat it healed, and a client's reaches the host ----");
         Release11979Scenarios.RunInto(Check);
+        PenetrationReportScenarios.RunInto(Check);
         Release11978Scenarios.RunInto(Check);
+        Console.WriteLine("---- penetration rate (average distinct enemies per hitting pellet), in-expedition only ----");
+        // 采集语义走真实 ShotSample / PlayerCombatStats / CombatStatsFormatter / CombatStrings；两个 HUD 辅助只扩展局内表格，
+        // 原有的 Fields / ProjectileFields / HeaderFields 一字不动，结算侧本轮不碰。
+        PenetrationScenarios();
+        Console.WriteLine("---- 1.19.80: a packet of an expedition this machine has left never lands in the next one ----");
+        // The first packet after a reset, the 3-refusal/3-second path, the transport queue and an old row interleaved with
+        // a current one are the four ways it used to get in. Driven over the real wire: a vanilla host, two clients.
+        CrossRunScenarios.RunInto(Check);
+        // ---- 1.19.79 (b): the in-level refresh may reuse its rows, and only while a row still describes the same
+        //      player in the same shape. Six cases drive the scoped projection against a detached one built from the
+        //      same state and compare every field the board reads - including the name, the category and the authority
+        //      bit, which a same-slot/same-id weapon can move underneath a reused row ----------------------------
+        Console.WriteLine("---- 1.19.79 (b): a reused display row never prints another player's history ----");
+        RunProjectFrameScenarios();
         Console.WriteLine($"PASS: {_assertions} combat-panel assertions");
     }
     // The same slot arithmetic HudTable.BuildGrid performs at runtime, with every geometry constant

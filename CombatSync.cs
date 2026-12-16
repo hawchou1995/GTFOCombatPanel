@@ -1,6 +1,7 @@
 using System;
 using System.Globalization;
 using System.Collections.Generic;
+using System.Text;
 using BepInEx.Configuration;
 using Player;
 using SNetwork;
@@ -103,6 +104,11 @@ internal static class CombatSync
     // machine's own measurement plus each peer's own row - and it is an estimate, because a squadmate that
     // answered nothing is not in it. It is never a dash when there is something real to divide by, and
     // never presented as measured when it is not.
+    //
+    // W-final: the absence path must not project. A host answers null, and a client whose host has stated no
+    // total while nobody answered answers null - both used to call `DisplayRows()` first, projecting the whole
+    // store and every cached row only to throw the list away. The per-refresh callers keep using
+    // `SquadTotalOf(rows)` on the list they already projected.
     internal static double? SquadTotal
     {
         get
@@ -110,10 +116,32 @@ internal static class CombatSync
             if (SNet.IsMaster) return null;
             double? host = Exchange.SquadFromHost;
             if (!host.HasValue && !Exchange.AnyPeerAnswered) return null;
-            double total = 0;
-            foreach (CombatPlayer row in DisplayRows()) total += Math.Max(0, row.Total.EnemyDamage);
+            double total = SquadDamageSum(DisplayRows());
             return host.HasValue ? Math.Max(host.Value, total) : total;
         }
+    }
+
+    // The same answer, from a squad list the caller has ALREADY projected. A client's board asks for this on
+    // every refresh, and `SquadTotal` behind it would project the whole roster a second time for one
+    // denominator - the client path that measures the least was paying for the most projections.
+    internal static double? SquadTotalOf(IReadOnlyList<CombatPlayer> rows)
+    {
+        if (SNet.IsMaster) return null;
+        double? host = Exchange.SquadFromHost;
+        if (!host.HasValue && !Exchange.AnyPeerAnswered) return null;
+        double total = SquadDamageSum(rows);
+        return host.HasValue ? Math.Max(host.Value, total) : total;
+    }
+
+    private static double SquadDamageSum(IReadOnlyList<CombatPlayer> rows)
+    {
+        double total = 0;
+        for (int index = 0; rows != null && index < rows.Count; index++)
+        {
+            CombatPlayer row = rows[index];
+            if (row?.Total != null) total += Math.Max(0, row.Total.EnemyDamage);
+        }
+        return total;
     }
 
     internal static void Register()
@@ -137,6 +165,13 @@ internal static class CombatSync
             // 1.19.78: the rounds a host grouped for a player's marks. A peer that does not know the kind never sends one,
             // and every other packet this build reads keeps its meaning.
             SquadNet.OnScanRoundEstimate = OnScanRoundEstimate;
+            // 1.19.80: one player's own penetration pair, stated by the machine that owns that row. A peer that does not
+            // know the kind never sends one, and every other packet this build reads keeps its meaning.
+            SquadNet.OnPenetrationReport = OnPenetrationReport;
+            // 1.19.80: the run this machine is in, for the queue's own fence. A packet the channel accepted in one run is
+            // dropped if it is still queued when this machine has moved to the next one; in-frame packets are unaffected,
+            // because the two reads happen inside the same frame and see the same counter.
+            SquadNet.LocalEpoch = () => Exchange.Generation;
             // The transport's own gate. It answers from the same evidence the exchange does and hands over the
             // greeting the exchange reserved, so a packet the exchange should never have asked for cannot reach
             // the wire by any other route; before the configuration is read the gate refuses everything, which is
@@ -396,6 +431,7 @@ internal static class CombatSync
                 if (send.Kind == SquadSendKind.SupplyKinds) { SquadNet.SendSupplyKinds(target, send.Kinds, send.Generation); continue; }
                 if (send.Kind == SquadSendKind.MedicalReceipt) { SquadNet.SendMedicalReceipt(target, send.Receipt, send.Generation); continue; }
                 if (send.Kind == SquadSendKind.ScanRoundEstimate) { SquadNet.SendScanRoundEstimate(target, send.Estimate, send.Generation); continue; }
+                if (send.Kind == SquadSendKind.PenetrationReport) { SquadNet.SendPenetrationReport(target, send.Penetration, send.Generation); continue; }
                 SquadNet.SendSnapshot(target, send.Snapshot, send.Generation);
                 rows++;
                 if (firstRowPeer == 0UL) firstRowPeer = send.Target;
@@ -499,16 +535,11 @@ internal static class CombatSync
             // the line's own object key, never part of the state - the state is normalised (digits collapse, because a
             // reason quotes generations and packet counts), so an identity kept there would fold four players behind one
             // peer into one line. With the owner as the object, the first row of a second player keeps its own line.
-            PacketLine("row", sender, ObjectKey(snapshot.Owner), decision.Accepted + ";" + decision.Reason, !decision.Accepted,
-                $"[DIAG] squad sync row: accepted={decision.Accepted}; peer={sender}; owner={snapshot.Owner}; peerGeneration={generation}; localGeneration={Exchange.Generation};");
+            PacketLine("row", sender, snapshot.Owner, decision, text =>
+                text.Append("owner=").Append(snapshot.Owner).Append("; peerGeneration=").Append(generation)
+                    .Append("; localGeneration=").Append(Exchange.Generation).Append(';'));
         }
-        catch (Exception error)
-        {
-            // N4: an exception that repeats for every packet used to print itself per packet. First occurrence always
-            // prints, then every doubling of the count, and the total is in the packet summary as well.
-            if (Packets.Error("row", error.Message, out int occurrences))
-                Plugin.Logger.LogWarning("squad sync snapshot could not be applied (" + occurrences + " time(s) so far): " + Short(error.Message));
-        }
+        catch (Exception error) { FailLine("row", "snapshot", error); }
     }
 
 
@@ -525,16 +556,12 @@ internal static class CombatSync
             // it, and a counted-then-summarised repeat (`SyncLogPolicy`). N3: the pack's owner is the object key, not
             // part of the normalised state, so the first split of a second player behind the same peer keeps its own
             // line. Totals, counters and the reason are unchanged.
-            PacketLine("supply kinds", sender, ObjectKey(kinds.Owner), decision.Accepted + ";" + decision.Reason, !decision.Accepted,
-                $"[DIAG] squad sync supply kinds: accepted={decision.Accepted}; peer={sender}; owner={kinds.Owner}; total={kinds.Total}; "
-                    + $"ammo={kinds.Ammo}; tool={kinds.Tool}; medical={kinds.Medical}; reason={decision.Reason}; peerGeneration={generation}; "
-                    + $"localGeneration={Exchange.Generation};");
+            PacketLine("supply kinds", sender, kinds.Owner, decision, text =>
+                text.Append("owner=").Append(kinds.Owner).Append("; total=").Append(kinds.Total).Append("; ammo=").Append(kinds.Ammo)
+                    .Append("; tool=").Append(kinds.Tool).Append("; medical=").Append(kinds.Medical).Append("; reason=").Append(decision.Reason)
+                    .Append("; peerGeneration=").Append(generation).Append("; localGeneration=").Append(Exchange.Generation).Append(';'));
         }
-        catch (Exception error)
-        {
-            if (Packets.Error("supply kinds", error.Message, out int occurrences))
-                Plugin.Logger.LogWarning("squad sync supply kinds could not be applied (" + occurrences + " time(s) so far): " + Short(error.Message));
-        }
+        catch (Exception error) { FailLine("supply kinds", "supply kinds", error); }
     }
 
     // 1.19.77: the medical packs a peer applied to this machine's own seat. Nothing is written here: the receipt is
@@ -550,16 +577,12 @@ internal static class CombatSync
         {
             SquadDecision decision = Exchange.OnMedicalReceipt(sender, generation, receipt, Now);
             if (decision.Accepted) Note(sender);
-            PacketLine("medical receipt", sender, ObjectKey(receipt.Recipient), decision.Accepted + ";" + decision.Reason, !decision.Accepted,
-                $"[DIAG] squad sync medical receipt: accepted={decision.Accepted}; peer={sender}; giver={receipt.Giver}; "
-                    + $"recipient={receipt.Recipient}; packs={receipt.Count}; receivedHere={Exchange.ReceivedReceipts}; "
-                    + $"reason={decision.Reason}; receiptRun={generation}; localGeneration={Exchange.Generation};");
+            PacketLine("medical receipt", sender, receipt.Recipient, decision, text =>
+                text.Append("giver=").Append(receipt.Giver).Append("; recipient=").Append(receipt.Recipient).Append("; packs=").Append(receipt.Count)
+                    .Append("; receivedHere=").Append(Exchange.ReceivedReceipts).Append("; reason=").Append(decision.Reason)
+                    .Append("; receiptRun=").Append(generation).Append("; localGeneration=").Append(Exchange.Generation).Append(';'));
         }
-        catch (Exception error)
-        {
-            if (Packets.Error("medical receipt", error.Message, out int occurrences))
-                Plugin.Logger.LogWarning("squad sync medical receipt could not be applied (" + occurrences + " time(s) so far): " + Short(error.Message));
-        }
+        catch (Exception error) { FailLine("medical receipt", "medical receipt", error); }
     }
 
     // 1.19.77: one native pack application this machine bracketed, handed the receivers it proved. `SupplyTracker`
@@ -584,16 +607,30 @@ internal static class CombatSync
         {
             SquadDecision decision = Exchange.OnScanRoundEstimate(sender, generation, estimate, Now);
             if (decision.Accepted) Note(sender);
-            PacketLine("scan estimate", sender, ObjectKey(estimate.Owner), decision.Accepted + ";" + decision.Reason, !decision.Accepted,
-                $"[DIAG] squad sync scan estimate: accepted={decision.Accepted}; peer={sender}; owner={estimate.Owner}; "
-                    + $"rounds={estimate.Rounds}; held={Exchange.ScanEstimateInbox.Count}; run={generation}; "
-                    + $"reason={decision.Reason};");
+            PacketLine("scan estimate", sender, estimate.Owner, decision, text =>
+                text.Append("owner=").Append(estimate.Owner).Append("; rounds=").Append(estimate.Rounds)
+                    .Append("; held=").Append(Exchange.ScanEstimateInbox.Count).Append("; run=").Append(generation).Append("; reason=").Append(decision.Reason).Append(';'));
         }
-        catch (Exception error)
+        catch (Exception error) { FailLine("scan estimate", "scan estimate", error); }
+    }
+
+    // 1.19.80 (task E): one player's own penetration pair, stated by that player's machine and by no other. `generation` is
+    // *this* machine's own run counter echoed back by the sender; the body carries the sender's own run (`SenderRun`), which
+    // the exchange compares with the counter it already holds for that peer and never adopts. Nothing here creates a row and
+    // nothing here moves a counter: a refused pair leaves every row exactly as it was.
+    private static void OnPenetrationReport(ulong sender, uint generation, PenetrationReport report)
+    {
+        try
         {
-            if (Packets.Error("scan estimate", error.Message, out int occurrences))
-                Plugin.Logger.LogWarning("squad sync scan estimate could not be applied (" + occurrences + " time(s) so far): " + Short(error.Message));
+            SquadDecision decision = Exchange.OnPenetrationReport(sender, generation, report);
+            if (decision.Accepted) Note(sender);
+            PacketLine("penetration", sender, report.Owner, decision, text =>
+                text.Append("owner=").Append(report.Owner).Append("; hits=").Append(report.Hits).Append("; pellets=").Append(report.Pellets)
+                    .Append("; slots=").Append(report.SlotCount).Append("; observed=").Append(report.Observed)
+                    .Append("; held=").Append(Exchange.PenetrationInbox.Count).Append("; senderRun=").Append(report.SenderRun)
+                    .Append("; run=").Append(generation).Append("; reason=").Append(decision.Reason).Append(';'));
         }
+        catch (Exception error) { FailLine("penetration", "penetration", error); }
     }
 
     // What this machine was told the squad's current host grouped for one player, or 0 when it was told nothing. The
@@ -648,8 +685,24 @@ internal static class CombatSync
     // of the last role it was told is the fallback. Nothing else about this method changed: one `return`, no catch, and
     // no branch that answers with the raw capture store.
     internal static List<CombatPlayer> DisplayRows()
+        => Finish(Exchange.Project(CombatTracker.Store.Snapshot(), OwnLookup(), LocalIsAuthority()));
+
+    // The in-level refresh's own rows. The frame is explicit and static because the board is the one caller that
+    // rebuilds this list on every poll and drops it before the next one; the rows it gets back are valid only until
+    // this method runs again. Nothing that outlives a poll may call it - a retained settlement, an outbound packet
+    // or a nested read keeps calling `DisplayRows()`, which still returns its own detached copy per row.
+    private static readonly SquadExchange.ProjectionFrame HudFrame = new SquadExchange.ProjectionFrame();
+
+    internal static List<CombatPlayer> DisplayRowsForHud()
     {
-        List<CombatPlayer> rows = Exchange.Project(CombatTracker.Store.Snapshot(), OwnLookup(), LocalIsAuthority());
+        HudFrame.Begin();
+        return Finish(Exchange.Project(CombatTracker.Store.Snapshot(), OwnLookup(), LocalIsAuthority(), HudFrame));
+    }
+
+    // One post-projection pass for both entry points, so a reused row and a detached row can never disagree about
+    // the lower bound or about the estimate marker.
+    private static List<CombatPlayer> Finish(List<CombatPlayer> rows)
+    {
         foreach (CombatPlayer row in rows) row?.ReconcileDamageLowerBound();
         // A share is only a measurement when the denominator is the squad's. Three denominators are not: a
         // host total that says it covers only the rows that host could measure, the sum of the rows this
@@ -725,18 +778,33 @@ internal static class CombatSync
 
     // One per-packet diagnostic, decided by `SyncLogPolicy` and counted only when it was really written (N2).
     //
-    // `objectKey` is the identity the line is about (the row's owner, the pack's owner) and `state` is what it says about
-    // that object (accepted or refused, and the reason). The two are kept apart (`N3`): the policy normalises `state` -
-    // digits collapse, because a reason quotes generations and packet counts - and folding an identity into that would
-    // merge every player behind one peer into a single line. `Reserve` gives the policy's answer, `Line` says whether the
-    // log accepted the text, and only then is the line committed: the summary can never claim a line this session's own
-    // dedupe or cap dropped.
-    private static void PacketLine(string kind, ulong peer, string objectKey, string state, bool anomaly, string text)
+    // `owner` is the identity the line is about (the row's owner, the pack's owner) and stays the object key, never part
+    // of the state (`N3`): the policy normalises the state - digits collapse, because a reason quotes generations and packet
+    // counts - and folding an identity into that would merge every player behind one peer into a single line.
+    //
+    // The line is assembled *after* the policy has said it will be written. A packet is judged once or twice a second per
+    // peer for a whole expedition and the policy answers "no" to nearly all of them (one recorded run counted 316 `row`
+    // and 315 `supply kinds` lines it held back), so formatting the fields first and dropping the text would be work done
+    // only to be thrown away. `fields` writes the tail of the line on the line's own builder; the text it produces is
+    // exactly the text this release has always written.
+    private static void PacketLine(string kind, ulong peer, ulong owner, SquadDecision decision, Action<StringBuilder> fields)
     {
-        SyncLogPolicy.Ticket ticket = Packets.Reserve(kind, peer, objectKey, state, anomaly);
+        SyncLogPolicy.Ticket ticket = Packets.Reserve(kind, peer, ObjectKey(owner), decision.Accepted + ";" + decision.Reason, !decision.Accepted);
         if (!ticket.Valid) return;
-        if (Line(text)) Packets.Commit(ticket);
+        var text = new StringBuilder(192);
+        text.Append("[DIAG] squad sync ").Append(kind).Append(": accepted=").Append(decision.Accepted).Append("; peer=").Append(peer).Append("; ");
+        fields(text);
+        if (Line(text.ToString())) Packets.Commit(ticket);
         else Packets.Cancel(ticket);
+    }
+
+    // N4: an exception that repeats once per packet used to print itself per packet. First occurrence always prints,
+    // then every doubling of the count, and the total is in the packet summary as well. One rule for the four packet
+    // kinds, so the wording and the bucketing cannot drift apart between them.
+    private static void FailLine(string kind, string what, Exception error)
+    {
+        if (!Packets.Error(kind, error.Message, out int occurrences)) return;
+        Plugin.Logger.LogWarning("squad sync " + what + " could not be applied (" + occurrences + " time(s) so far): " + Short(error.Message));
     }
 
     // The stable, un-normalised identity a line is about. Decimal and invariant, because this is a key rather than a

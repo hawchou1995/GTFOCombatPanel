@@ -667,20 +667,22 @@ internal static class RevealNameAndLogPolicyScenarios
             "and the raw-name display is gone");
 
         // C: the packet lines are bounded through the policy, and the counts are flushed at both resets.
-        check(sync.Contains("PacketLine(\"row\", sender, ObjectKey(snapshot.Owner),")
-              && sync.Contains("PacketLine(\"supply kinds\", sender, ObjectKey(kinds.Owner),")
-              && sync.Contains("SyncLogPolicy.Ticket ticket = Packets.Reserve(kind, peer, objectKey, state, anomaly);")
-              && sync.Contains("private static void PacketLine(string kind, ulong peer, string objectKey, string state, bool anomaly, string text)")
+        // S: the same bound, on the shape this release uses - the policy is asked first (`Reserve`), the line is
+        // formatted only when it will be written, and the four packet kinds still name their own object key.
+        check(sync.Contains("PacketLine(\"row\", sender, snapshot.Owner, decision,")
+              && sync.Contains("PacketLine(\"supply kinds\", sender, kinds.Owner, decision,")
+              && sync.Contains("SyncLogPolicy.Ticket ticket = Packets.Reserve(kind, peer, ObjectKey(owner), decision.Accepted + \";\" + decision.Reason, !decision.Accepted);")
+              && sync.Contains("private static void PacketLine(string kind, ulong peer, ulong owner, SquadDecision decision, Action<StringBuilder> fields)")
               && sync.Contains("private static string ObjectKey(ulong owner) => \"owner:\" + owner.ToString(CultureInfo.InvariantCulture);")
-              && sync.Contains("if (Line(text)) Packets.Commit(ticket);")
+              && sync.Contains("if (Line(text.ToString())) Packets.Commit(ticket);")
               && sync.Contains("else Packets.Cancel(ticket);")
-              && sync.Contains("Packets.Error(\"row\", error.Message, out int occurrences)")
-              && sync.Contains("Packets.Error(\"supply kinds\", error.Message, out int occurrences)")
+              && sync.Contains("FailLine(\"row\", \"snapshot\", error);")
+              && sync.Contains("FailLine(\"supply kinds\", \"supply kinds\", error);")
               && sync.Contains("FlushPacketSummary(\"expedition reset\");") && sync.Contains("FlushPacketSummary(\"new lobby\");")
               && sync.Contains("Packets.Summary()") && sync.Contains("Packets.Reset();"),
             "the two per-packet lines are reserved, committed only when the logger really wrote them (N2), the two catch blocks go through the bounded error line (N4), and the counted repeats are flushed at the expedition and lobby resets");
         check(!sync.Contains("\"owner=\" + snapshot.Owner") && !sync.Contains("\"owner=\" + kinds.Owner")
-              && sync.Contains("decision.Accepted + \";\" + decision.Reason, !decision.Accepted,"),
+              && sync.Contains("ObjectKey(owner), decision.Accepted + \";\" + decision.Reason, !decision.Accepted)"),
             "the owner is no longer folded into the state the policy normalises: it is passed as the line's own object key, so the same peer forwarding four different decimal owners keeps four first lines (N3)");
 
         // D: F1-STALL - the stall clock is fed with the ledger's own facts every time it is asked, and its bound comes
