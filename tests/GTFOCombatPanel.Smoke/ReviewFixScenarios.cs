@@ -32,5 +32,9 @@ internal static partial class Program
         var next = cache.Update(new[] { new CombatPlayer(301) }, 1)[0];
         Check(next.Impact.MinorKills == 4 && next.Impact.SleepingMinorKills == 2 && next.Impact.UnknownStateMinorKills == 1,
             "settlement retains legacy kill subsets with their total as one group");
+        int archetypeName = tracker.IndexOf("string name = item == null ? slot.ToString() : item.ArchetypeName;");
+        int publicNameFallback = tracker.IndexOf("if (string.IsNullOrEmpty(name) && item != null) name = item.PublicName;");
+        Check(archetypeName >= 0 && publicNameFallback > archetypeName,
+            "settlement weapon labels use ArchetypeName first like KillFeed and only fall back to PublicName when it is empty");
     }
 }

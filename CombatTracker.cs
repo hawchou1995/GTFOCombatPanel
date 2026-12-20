@@ -422,7 +422,7 @@ internal static class CombatTracker
     internal static void CompleteEwcDamage(Dam_EnemyDamageBase target, DamageSample sample, double recordedBefore)
     {
         if (target == null || sample.Player == null) return;
-        bool client = !SNet.IsMaster && !CombatSync.HostRunsMod;
+        bool client = !SNet.IsMaster && !CombatSync.HostHasDamageForLocal;
         // 1.19.65 (M2): an enemy whose damage base was not readable at its own `Setup` left a pending spawn behind.
         // This is the first client-side damage entrance that can see that base, so the spawn is consumed before any
         // ledger keyed by the pointer is read - a reused pointer never inherits the previous occupant's spent
@@ -621,15 +621,16 @@ internal static class CombatTracker
     // lagging higher snapshot never hands spent budget back.
     //
     // Nobody counts a blow here twice: the host never enters this path (it reads every blow through the
-    // record path) and neither does a client whose host runs this mod (the host's record of that blow
-    // reaches it). Only a client whose host runs nothing falls back to measuring its own blows locally,
-    // which is the same split Dinorush's StatDisplay makes on MasterHasMod.
+    // record path) and neither does a client whose host has actually delivered authoritative damage for this
+    // machine's row (the host's record of that blow reaches it). Only a client whose host has not delivered
+    // such damage - whether it runs no mod or only answered a handshake - falls back to measuring its own
+    // blows locally, which is the same split Dinorush's StatDisplay makes on MasterHasMod.
     internal static void NoteLocalOutgoing(Dam_EnemyDamageLimb limb, Agent source, float healthBefore,
         DamageKind kind, uint gearCategoryId = 0, float dam = 0f)
     {
         try
         {
-            if (SNet.IsMaster || CombatSync.HostRunsMod) return;
+            if (SNet.IsMaster || CombatSync.HostHasDamageForLocal) return;
             if (limb == null || limb.m_base == null || !float.IsFinite(healthBefore)) return;
             var agent = source == null ? null : source.TryCast<PlayerAgent>();
             SNet_Player owner = agent == null ? null : agent.Owner;
@@ -675,11 +676,12 @@ internal static class CombatTracker
             if (!_loggedOutgoing)
             {
                 _loggedOutgoing = true;
-                // The claim is the one this machine can actually make: `HostRunsMod` is `SNet.IsMaster || Exchange.HostAnswered`,
-                // so what was observed is that no usable host data arrived for this run - never that the host runs no panel.
-                // A host that runs the panel but was never reached looks identical here, and the log must not tell the
-                // two apart on this machine's behalf.
-                Plugin.Logger.LogInfo($"[DIAG] local damage fallback: this machine is a client that has received no usable host data for this run (the host has not answered on this build's protocol, so it is not the authority this machine is reading), so a blow it deals itself has to be measured here - {amount:0.0} damage on {entry?.Name ?? "unknown weapon"}, from healthBefore={healthBefore:0.0}, healthAfter={healthAfter:0.0}, dam={dam:0.0}, out of the one balance this enemy instance has left ({Budget.Remaining(limb.m_base.Pointer):0.0} after this blow) - because the game never sends a machine its own damage back. The health the enemy lost across the call is used whenever it moved; when it did not, the figure the weapon carried in is used instead. Either way the figure is capped by that enemy's own remaining health, shared by all its limbs and weapons and never by its maximum health: a lower health this machine later reads is a sync change it did not cause, it only lowers the balance and is never credited here, while a lagging higher snapshot never hands spent budget back. A reading that really moved is the one thing that can also take an estimate back - see the withdrawal line. The figure is marked as an estimate, and a host that does answer this build's protocol replaces it with the blow it applied.");
+                // The claim is the one this machine can actually make: the gate is `HostHasDamageForLocal`, that is
+                // `SNet.IsMaster || Exchange.HasHostDamageForLocal`, so what was observed is that the host has not
+                // delivered authoritative enemy damage for this machine's row in this run - never that the host runs
+                // no panel. A host that answered the handshake (`HostRunsMod`) but has not delivered this machine's
+                // statistics looks identical here: a handshake is not the same as receiving the local row.
+                Plugin.Logger.LogInfo($"[DIAG] local damage fallback: this machine is a client for which the host has not delivered authoritative damage for its own row in this run (the host has not actually provided the local row's enemy damage on this build's protocol - answering the protocol's greeting is only a handshake and does not mean this machine's statistics arrived, so it is not the authority this machine is reading), so a blow it deals itself has to be measured here - {amount:0.0} damage on {entry?.Name ?? "unknown weapon"}, from healthBefore={healthBefore:0.0}, healthAfter={healthAfter:0.0}, dam={dam:0.0}, out of the one balance this enemy instance has left ({Budget.Remaining(limb.m_base.Pointer):0.0} after this blow) - because the game never sends a machine its own damage back. The health the enemy lost across the call is used whenever it moved; when it did not, the figure the weapon carried in is used instead. Either way the figure is capped by that enemy's own remaining health, shared by all its limbs and weapons and never by its maximum health: a lower health this machine later reads is a sync change it did not cause, it only lowers the balance and is never credited here, while a lagging higher snapshot never hands spent budget back. A reading that really moved is the one thing that can also take an estimate back - see the withdrawal line. The figure is marked as an estimate, and a host that delivers authoritative damage for this machine's row replaces it with the blow it applied.");
             }
         }
         catch (Exception error) { LogImpact("local outgoing damage", error); }
@@ -799,11 +801,12 @@ internal static class CombatTracker
     {
         try
         {
-            // The same split StatDisplay makes on `MasterHasMod`: while a host that runs this mod is
-            // measuring everybody, the local machine must not count its own blows as well, or every blow
-            // would be on the board twice. With no such host, this is the only place an EWC weapon's
-            // explosive damage is ever seen.
-            if (CombatSync.HostRunsMod) return;
+            // The same split StatDisplay makes on `MasterHasMod`: while the host has actually delivered
+            // authoritative damage for the local row (`HostHasDamageForLocal`), the local machine must not count
+            // its own blows as well, or every blow would be on the board twice. A host that answered the handshake
+            // alone has not delivered that data; with none, this is the only place an EWC weapon's explosive
+            // damage is ever seen.
+            if (CombatSync.HostHasDamageForLocal) return;
             if (lookup == 0UL || !(amount > 0f) || !float.IsFinite(amount)) return;
             if (!Store.TryGet(lookup, out CombatPlayer player) || player == null) return;
             if (!SNet.TryGetPlayer(lookup, out SNet_Player ewcOwner) || ewcOwner == null) return;

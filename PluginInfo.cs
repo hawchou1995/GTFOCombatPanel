@@ -181,8 +181,311 @@ internal static class PluginInfo
     // scan is still counted, including a sweep of enemies the squad already has. That numeric rule is the whole source
     // change: display, layout, scoring, protocol, bots and remote estimates are untouched, and this number carries it.
     // 1.19.71: default settlement bounds and glyphs depend on the window, not on native page elements.
-    // 1.19.72–79: receiver-side medical counts, supply efficiency and remote scan rounds.
-    // The v8 snapshot size is unchanged. Receipts and estimates use separate packet kinds.
-    // 1.19.80-81: penetration display and cross-run isolation.
-    internal const string Version = "1.19.81";
+    // 1.19.72: a medical figure this machine holds no evidence for prints `?`, never a zero.
+    // 1.19.73 (the recorded 1.19.72 Survival host log): the host credited a teammate no health pack at all while
+    // every heal of theirs was being measured - `supply utilization: medical, giver=...` beside a
+    // `heal-without-application` line - because the only pack counter was the native application bracket, and that
+    // bracket exists only on the machine that opened the item. A teammate who runs no copy of this mod applies
+    // theirs on their own machine, so the host never saw a bracket and the settlement cell printed `?` for a player
+    // who had really used packs. The credential is now the pack itself: the resource-pack slot of that player's own
+    // (synced) backpack, the game's own pack item in it (`Gear.ResourcePackFirstPerson.m_packType` = the health
+    // pack) and the charges `PlayerAmmoStorage.ResourcePackAmmo.BulletsInPack` says are left - the same trio the
+    // installed ForgeCore mod reads for a teammate's gear card. `MedicalPackEvidence` turns a real drop of that count
+    // on the same item into one candidate set, and the heals from that player join it. Who received it is decided when
+    // that set closes - the pairing window, the same player's next charge, or the frame's own flush
+    // (`SupplyTracker.SettleRemotePacks` from `PanelBehaviour.Update`) - and only a set with exactly one distinct
+    // receiver writes one pack, through `MedicalPackCredit.Apply`, the function the native bracket pays through too.
+    // Two receivers inside one set is a conflict and is dropped: a pack for B and a syringe for A travel the same heal
+    // channel and no native triple names the pack's real target, so writing both (or guessing one) is the fabrication
+    // this release must not ship. A heal on its own is never a pack - `ReceiveAddHealth` is also how a syringe another
+    // mod applies to a teammate travels, which is why the first attempt at this release was rejected - and nothing
+    // pairs across a break: a replaced item, a changed pack kind, a refill, a failed read of that player's slot and an
+    // unexplained drop all sever the wait, so a syringe's patient from a tool-pack slot can never be paid by the health
+    // pack opened next. The pack this machine opened itself (its own seat, a bot it simulates, or an open bracket) is
+    // refused here, so nothing is counted twice; bracket counting, efficiency attribution, the wire protocol, the
+    // merge, the scoring and every other row are untouched. The closure review of this same number found the last way a
+    // heal could still be paid by a pack it never received: a heal was held with no readable baseline at all (or with
+    // another kind in that slot) and the first reading of a new item kept that wait, so the pack's first consumption
+    // credited it. A heal is now held only while this machine holds a readable health-pack baseline for that player; the
+    // first reading of an item drops anything still waiting; a read that threw is reported to the ledger as the failed
+    // read it is; the whole path is refused on a machine that is not the host, so every client figure stays exactly what
+    // 1.19.72 wrote; and the frame flush runs once, before `ObserveState`, because a second call with the same clock could
+    // only re-read a ledger that same frame had already emptied.
+    // 1.19.74: the medical column no longer turns a *counted* zero into `?`. 1.19.41-1.19.73 set the row's
+    // `SelfMedicalKnown` only inside the credit itself, so a row this machine had proved received no medical pack -
+    // the Survival run of 2026-12-03 16:58 printed `88.9% / 1 / 0 / ?` for a bot and `25.0% / 2 / 0 / ?` for the host's
+    // own seat, on a host that opened every one of those packs in its own bracket - printed an absence instead of the
+    // zero it had counted. The answer is now the run's coverage (`MedicalCoverage`, refreshed once per frame from
+    // `PanelBehaviour.Update`): the host for the whole run, both pack applications and the give bracketed here, and no
+    // seat from another machine in the roster. A lost fact is one this machine saw inside its own open bracket - an
+    // application whose user could not be read, a native call that threw before it completed, a give that named
+    // somebody other than the pack's user, a give whose receiver or amount could not be read, a proven receiver this
+    // machine could not write. A giver-sourced heal with *no* bracket open (a syringe, another mod's heal) is not one
+    // of them: it is counted and logged as a diagnostic, never a pack and never a
+    // refusal. A remote seat in the roster, a run this machine did not begin on the level's own `Generating` edge
+    // (half of it ran before this machine's first frame) and a host migration after it began all keep `?`. Nothing
+    // else moves: a credited row keeps its count, a run that loses any of those facts prints `?` again, no figure is
+    // invented, no packet, merge, score or other row is touched, and a run with no pack at all still prints the
+    // placeholder it printed before.
+    // 1.19.75 (the recorded 1.19.74 Survival run of 2026-12-03 17:45:54, reviewed and corrected): the medical row the
+    // log carried was `effective=5, intended=20, uses=1, mean=25.0%` beside `intendedRel=0.2`, for a squad whose player
+    // data says `"health": 25.0` - one sample, read against a denominator that was not its own. That is what the log
+    // proves. The same expedition's own settlement archive (`CombatPanel-results-20261203-174554-638-r2-...-success.json`,
+    // version=1.19.74) records `"A1pha"` as `selfAmmoUses=2, selfMedicalUses=0` with the cell `33.8% / 2 / 0 / 0`, i.e.
+    // that row consumed two packs and received no health pack at all. Neither number proves nor disproves how many
+    // medical samples that expedition held, and it cannot: the log is once-per-key and the archive keeps only the row's
+    // result mean, not the per-sample ratios. So that session's sample count and its old mean are both unreconstructible
+    // - the earlier "6+2" inference and the old mean it printed are withdrawn, without a replacement number.
+    //
+    // What the installed binaries really do, read out of this profile's own RVA map:
+    //   * `Dam_PlayerDamageBase.ReceiveAddHealth` (0x16172F0) returns first thing unless this machine is the host. On the
+    //     host it decodes `pkt.health.Get(this.HealthMax)` - THIS damage object's maximum, never the giver's and never a
+    //     fixed 100 - adds `this.Health`, clamps with `Mathf::Min(sum, HealthMax)` and replicates a set-health. So the
+    //     plan is `Get(receiver.HealthMax)`; 1.19.75's `Get(1f) * HealthMax` was the same number, and the shipping decode
+    //     now calls the native form directly instead of assuming the two maxima agree. The giver's own
+    //     `GiveHealth(giverAgent, amountRel)` is a relative share, not a decoded amount, and is never the denominator. A
+    //     machine that is not the host samples nothing: its before/after pair is 0 because nothing happened there, and a
+    //     0% read on it would be fabricated.
+    //   * `PlayerAgent.GiveDisinfection` (0x1304950) applies its own write. It builds
+    //     `pInfection { amount = -amountRel, mode = Add, effect = DisinfectionPack }` and calls
+    //     `Dam_PlayerDamageBase.ModifyInfection(data, true, true)` (0x1616490) on the patient's own damage object in the
+    //     same call, which adds the amount to `Infection` and clamps it into 0..1. Only `ReceiveModifyInfection`
+    //     (0x1617900) - the network callback - passes `(data, false, true)`, and a pack this machine spends on itself, on
+    //     a bot or on a teammate never reaches it. The rejected 1.19.75 candidate hooked that callback and therefore
+    //     produced no sample at all for exactly the local uses this feature exists for.
+    //   * That body contains no heal either: a disinfection pack does not heal as it disinfects. 1.19.74's exclusion of
+    //     "the heal a disinfection pack produces" rested on an assumption the binary does not support; the exclusion is
+    //     kept as a guard only, and nothing is reported as evidence for a heal that does not happen.
+    //   * The give's scope is PUBLISHED only after those reads returned (`DisinfectionBracket.Enter`), and the
+    //     finalizer pops exactly the frame that scope published. Before this closure the scope was assigned to the
+    //     thread first: a read that threw left it standing while the finalizer got no state at all, so the guard
+    //     answered for that receiver for the rest of the expedition and every later heal of theirs was filtered out
+    //     of the medical figure. `Release` pops only the frame that is on top, so a nested give restores exactly the
+    //     outer one. Ordinary player-sourced heals are still measured for the giver's efficiency (1.19.74 did the
+    //     same), and neither the beneficiary's pack count nor a disinfection sample may come from a syringe.
+    // So one disinfection pack is measured around its own give: the receiver's `Damage.Infection` before and after that
+    // call, the give's own `amountRel` as the plan, one sample per call (an exception closes it with nothing left
+    // pending), credited to the giver. No pairing window, no claim ledger, no `Set` decode - the native call names its own
+    // effect and applies it synchronously. A station's write never comes through this call, and neither does a syringe or
+    // another mod's heal. Nothing in this release writes to the game, and the protocol, the merge, the scoring, the bot
+    // figures and every other cell are untouched.
+    // 1.19.76: a disinfection pack is not a supply use, so it enters no supply efficiency at all. 1.19.75 measured
+    // one sample per `PlayerAgent.GiveDisinfection` (RVA 0x1304950) - the give's own `amountRel` as the plan and the
+    // receiver's own `Damage.Infection` before and after the call as the delivery - and wrote it to the giver's row
+    // with `Record(scope.Giver, use, "disinfection")`. That sample is deleted, and with it everything that only
+    // served it: `SupplyEfficiency.DisinfectionPlan`/`Removed`/`DisinfectionApplication`, the receiver's infection
+    // before/after reads, the `Damage`/`Giver`/`Application` fields of the give's scope, and the close-time
+    // diagnostics that reported a removal. What is left is the whole rule: a disinfection give adds no use, no
+    // intended sum and no mean for the player who spent it or for the player it landed on - whether it removed
+    // everything it planned, part of it, overflowed the receiver's infection, or removed nothing - and it writes no
+    // 0% either. The native body is why: the give builds `pInfection { amount = -amountRel, mode = Add, effect =
+    // DisinfectionPack }` and applies it with `Dam_PlayerDamageBase.ModifyInfection(data, true, true)` (RVA
+    // 0x1616490) in that same call, and it contains no `AddHealth` and no health packet. An infection removal is not
+    // an ammo, tool or health delivery, and averaging it beside them changed the figure the packs really earned.
+    //
+    // What stays, unchanged in behaviour: the give's scope and the guard it answers (`IsDisinfectionGive` through
+    // `DisinfectionBracket`), so a heal that ever arrives inside the give is still never claimed as this
+    // application's health pack and never becomes a 血包 on the receiver's row; the publish-last rule and the
+    // nesting/exception cleanup of that bracket (a begin that threw publishes nothing, an inner close restores
+    // exactly the outer give); the medical recovery afterwards (that receiver's next giver-sourced heal is measured
+    // again); and the game's own effect (nothing here writes to the game). The medical arithmetic is untouched:
+    // `data.health.Get(receiver.HealthMax)` with `min(health + delta, HealthMax)` and the host-only sample stay
+    // exactly as 1.19.75 shipped them, so a 25-point receiver given a 0.2 share still reads plan 5, real 5, 100%.
+    // Ammunition and tool uses, the give/benefit attribution, the bot's known zero, the settlement history and the
+    // protocol are untouched; the ledger still counts a disinfection give as an excluded give
+    // (`PackApplyLedger.NoteExcludedGive`), which is a diagnostic counter and never a value in the average.
+    // 1.19.77: the medical pack the *receiving* machine could not count. A pack is counted where it is applied -
+    // `SupplyTracker.EndApply` closes the native bracket and `MedicalPackCredit.Apply` writes one pack onto each proven
+    // receiver's row - and that row is on the pack user's machine. The receiver's own row lives on the receiver's
+    // machine, which never runs that machine's native `GiveHealth`, so its own bracket never fires: the recorded
+    // 1.19.76 PE Pure client (2026-12-03, a host that runs no mod) had a teammate whose six medical packs existed only
+    // as a figure on somebody else's screen, while that seat's own cell kept `?`. (The earlier cut of this number read
+    // the receiver's own pack *split* as proof and set `SelfMedicalKnown` from it; that changed no figure any cell
+    // printed - `CombatStrings.SupplyCell` already draws a positive medical count without the flag - and it is
+    // withdrawn.) The missing direction is now a message: the machine that applied a proven native pack tells the
+    // receiving seat how many medical packs it has received from it in this run (`MedicalReceipt`), in a packet of its
+    // own kind on the envelope the pack kinds already use, so every existing packet keeps its shape, meaning and
+    // version and a build that does not know the kind consumes it (the `SupplyKinds` precedent). The count is
+    // cumulative per giver/recipient/run, so a duplicate, a re-send and a reordered packet are the same message, two
+    // givers add up instead of cancelling, and no receipt can be counted on a seat other than the one it names. Only a
+    // proven native application produces one (never a heal packet, never a disinfection give, never a bot, never the
+    // pack's own user), and only a client whose squad host has not answered with this build puts one on the wire, while the
+    // projection counts one on every machine that is not the authority: on a host nothing is added at all, and a host that
+    // answers *later* in a run stops new receipts without withdrawing what that run already accepted.
+    // machine keeps the count in its own cache and adds it at projection time to the row it draws for itself - a clone,
+    // so the capture store, the authoritative counters, the merge rules and every other row are untouched. That row - the
+    // clone, with the packs this seat received on it - is also what this seat now sends the other clients (`ProjectOwn`),
+    // because "this seat consumed these packs" is that seat's own fact and those machines run no bracket for it; the
+    // receiver replaces `SelfSupplyUses` from the snapshot instead of adding to it, so nothing doubles.
+    //
+    // 1.19.77 fence, closing the three ways that message could still be wrong. (1) The run in its envelope is the
+    // *recipient's* own counter, echoed: this machine stamps only the peer run it has confirmed, the receiver accepts
+    // only strict equality with its current run, and a count accrued against another of that seat's runs is refused
+    // rather than relabelled - so a receipt minted in the expedition that just ended cannot land in the new one, and the
+    // two machines' counters never have to agree. A receipt also may not establish or repair a sender's run (only that
+    // sender's own hello, row or split may), so it cannot be used to adopt a counter of somebody's choosing. (2) A
+    // roster read that came back empty - `CombatSync.Roster` answers empty when the game's own slot list cannot be read,
+    // i.e. the frames in which the network is closing - is not a squad that left: `Prune` forgets nobody for it, and the
+    // counts go only when a roster that answered drops that one lookup, or when a new expedition or lobby is confirmed.
+    // (3) The receiving seat relays its projected own row and the split that belongs to it, with its own measured
+    // counters and efficiency untouched.
+    // 1.19.77 tail: the projection used to ask the send path's own question - `!localIsAuthority && !HostAnswered` - so a
+    // host that answered *during* a run took every receipt this run had already proved off this machine's own row, while
+    // the settlement and the archive kept the higher figure: the screen and the settlement disagreed about a pack the
+    // evidence had accepted. `Project` now counts on one condition only (`!localIsAuthority` - this machine cannot
+    // measure its own seat when it is the authority), and `OnMedicalReceipt` refuses every *new* entry once
+    // `HostAnswered`, after the identity gates it already had and before the run fence, both of which are unchanged. The
+    // send side is untouched: a client whose host has not answered still mints the receipt and the row that carries it,
+    // and a host, a squad whose host answered from the start, a bot and the medical efficiency keep exactly what they
+    // had. No new packet, no new field, no new wire rule.
+    // 1.19.78: the scan-round figure that only the host could form now reaches the machines that draw it.
+    //
+    // A Bio Tracker activation is readable only on the machine holding the scanner (`Gear.EnemyScanner.m_recharging`),
+    // and the grouping of one player's confirmed tags into rounds is formed only where those confirmations arrive - the
+    // host (`ScanRoundEstimateLedger`). The recorded 2026-12-10 22:42 Toa failure round is that boundary end to end: the
+    // local seat (A1pha) was a client, the squad host was 咸蛋超人, two teammates carried Bio Trackers, and both of their
+    // rows printed `~扫描 — 次 / 首次 221 只 / 累计 349 只` and `~扫描 — 次 / 首次 369 只 / 累计 457 只` - the marks had
+    // travelled, the activation count had not, because the machine that grouped it had no way to say so, and the two
+    // scanner holders never answered this machine's greetings, so their own measured counts never arrived either.
+    //
+    // Two additive changes, both built so a peer that knows none of them keeps reading every packet it already reads:
+    //
+    // (1) `SyncFlags2.ScanUsesMeasured` - one bit of the second flag word, so no packet changes length. It states whether
+    //     the row's `ScanUses` is a measurement read off the holder's own cooldown, which is what lets a receiving machine
+    //     tell a counted zero (`扫描 0 次`) from an absence (`扫描 — 次`). Only the machine that read that cooldown sets
+    //     it, and `SquadExchange.OnSnapshot` clears it at the door on every row a host relays for somebody else, so a
+    //     second and third copy of one measurement keeps the number and loses the claim. `SyncProtocol.Apply` and
+    //     `CombatMerge.ApplyRemote` restore `ScanUsesKnown` from that bit alone - never from the count.
+    //     The *mark* figures are a statement of their own and do not ride that bit: at the boundary this release
+    //     introduces - one description measured the count, the other counted the marks - `SyncProtocol.Combine`,
+    //     `SyncProtocol.Apply` and `CombatMerge.ApplyRemote` keep the observed first and cumulative marks by their own
+    //     magnitude in either arrival order, because the machine that read the cooldown very often sees no native
+    //     confirmations at all (the recorded row is 221/349 against 0/0). Every pair that does not cross that boundary
+    //     keeps the released branch exactly, and a later report can never re-label a measured count as an estimate.
+    // (2) `SyncProtocol.KindScanRoundEstimate` = 5, a body of `ulong owner + uint rounds + uint senderRun` (the third field
+    //     fills the tail padding the first two left, so the body is still 16 bytes), in a packet of its own kind in
+    //     the same envelope. `SquadExchange.HostRows` sends the figure the host's own ledger holds for that player, beside
+    //     the row, at the cadence a host already sends rows; `ScanRoundEstimateInbox` keeps it per described player, and
+    //     `SquadExchange.OnScanRoundEstimate` takes it only from the roster's host, only for a roster member, never for
+    //     this machine's own row and never on a machine that is itself the host. Two counters fence it and neither is read
+    //     from this machine's own: the envelope carries *this machine's* run, echoed back by the sender, and the body's
+    //     `senderRun` must equal the counter this machine's handshake already holds for that peer - strictly, adopting
+    //     nothing, so a grouping never establishes, advances or repairs any peer's counter. The body's half is the one an
+    //     envelope cannot supply: when the host begins a new run of its own this machine's counter does not move, so only it
+    //     keeps the previous host run's late figure from standing in for the smaller one the new run has grouped. The box is
+    //     emptied by a new expedition, a new lobby, a departure, an authority change and a recovered host restart (an
+    //     unreadable roster empties nothing, and the display keeps reading what it accepted through the placeholder frames).
+    //     `ScanRoundEstimateInbox.Display` applies the host ledger's own rule: a measured count, a counted zero included,
+    //     always wins, so the grouping only fills a slot that has nothing measured behind it - and the cell prints it
+    //     with the `~` the rest of the sheet uses, because it was formed on another machine.
+    //
+    // Nothing else moves. `ScanUses`, `ScanFirstMarks` and `ScanMarks` are never written by the grouping, no mark total is
+    // ever turned into a round count, no packet of kinds 1-4 changes shape or meaning, `SyncSnapshot` gains no member,
+    // no merge or settlement-cache rule mentions the figure, and the scoring path still uses first marks alone. A host's
+    // own board prints the same number it printed before, without the marker, because there the figure is its own ledger's
+    // grouping rather than a number that arrived over the wire.
+    //
+    // 1.19.79: the medical pack a *modded host* applied had no witness at all.
+    //
+    // 1.19.77 sent the receipt only from a client whose squad host runs no mod, and 1.19.78 stopped taking a new one once
+    // that host answered. Both gates came from one wrong premise: that a host which answers with this build describes
+    // every seat itself. It measures every row, but it cannot describe a row *to its holder* - `OnSnapshot` caches a row
+    // about this machine and `Project` merges it with `own = true`, and `CombatMerge.ApplyRemote` never takes
+    // `SelfSupplyUses` from a received snapshot; `OnSupplyKinds` refuses a split about this machine's own row at the door.
+    // So a seat that a modded host healed kept the `?` of an unmeasured kind, in both directions (the host's own row did
+    // not see a client's pack either). On the 1.19.78 Survival line r6 printed `?`, r8 printed `1`, four `Empty` windows
+    // were ammo, and no usable host answer existed - three separate facts, none of which named a missing pack.
+    //
+    // The receipt now travels from a host as well, and is taken whatever the squad's host answered. Nothing else about it
+    // moves: the giver must be the sender, the receiver must be this machine's own seat, the named run must be this
+    // machine's current one exactly, the sender's own run must already be known, the highest count per giver wins inside a
+    // run, a reordered or duplicate packet adds nothing, an empty roster clears nothing, and a confirmed new expedition, a
+    // new lobby or a new host still drops the ledger. Two gates close the abuses the old ones hid:
+    //
+    //   * only an application whose `Owner` is this machine's own player mints a receipt - `ApplyPackBot` runs the same
+    //     native bracket with the bot as the owner, and this machine may not claim a bot's application as its player's;
+    //   * the received count is projected onto this machine's own row on *every* machine, the authority included, because
+    //     the two sources are disjoint by construction: a receipt's giver is remote (`IsUsable` refuses giver == receiver)
+    //     and the native credit only writes a receiver that is not the pack's user. A self-application is never a receipt
+    //     and a remote application is never a bracket, so the number cannot double.
+    //
+    // A host's own row therefore changes: it now carries the packs clients applied to it, which no native call on that
+    // machine ever observed. Nothing is written to the capture store, no split of another machine's figures is taken, the
+    // medical efficiency and its giver-side formula are untouched, and no packet changes shape: the kind, the body and the
+    // protocol version (8) are exactly what 1.19.77 sent. A 1.19.77/78 peer still refuses or withholds this packet by its
+    // own old rule, so a mixed lobby degrades to precisely the 1.19.78 behaviour rather than to a wrong figure.
+    // 1.19.80: a packet minted in an expedition this machine has left could be read as the next one's.
+    //
+    // The fence used to be the per-peer association only, and `Reset()` wiped it - on a lobby change, on a new expedition and
+    // on a change of host. The first packet after such a reset was therefore "the first this machine ever had from that
+    // sender" and adopted whatever run it named, so a row, a split or a hello of the run just left landed in the new board
+    // and settlement (the 2026-12-15 Toa rounds). The two machines count their own expeditions, so nothing may compare them:
+    // a peer in its own run 1 is a legal peer of a machine in run 7, and this release reads the local counter only to tell
+    // one run of *this* machine from the next.
+    //
+    // What the exchange keeps now is one note per sender - the highest counter it ever took *figures* at, and the run of this
+    // machine that saw it - plus, kept apart from that note, the numbers this machine already took figures at in runs of its
+    // own that have ended. `Reset()` keeps both: what a lobby, a run or a host change forgets is the association (who
+    // answered, when they were asked), never what that machine already said. Figures (a row, a split) are taken only at that
+    // counter *while this machine is still in the run that took it*, at a newer one, or - inside the run that saw it, and only
+    // for a number this machine has never taken from that sender - after the released 3-refusal/3-second insistence that a
+    // genuine restart needs. A number of an ended run is refused however often it is repeated and however long it waits: the
+    // released insistence path used to adopt it and the row of the run this machine had left with it, because the single note
+    // had already been overwritten by the newer run. An equal counter is refused once this machine has moved on even if it
+    // once watched that counter rising: that note outlived the run which earned it, and the same packet was then taken again
+    // in every run after. A hello moves the *association* only - it is never what establishes or advances the note about
+    // figures - so the medical receipt and the scan-round grouping of a peer whose counter has not moved stay reachable (both
+    // are fenced by this machine's own run in their own handlers), and no greeting can open the door to figures. The fence
+    // decides before the peer's liveness is refreshed, so a refused packet cannot keep a route warm. The transport queue
+    // records the run a packet was *received* in - read before the bytes are decoded - and drops it when the main thread
+    // has moved on, which closes the already-queued crossing; in-frame packets share the frame's counter and are untouched.
+    //
+    // Boundary, stated rather than papered over: the wire has no expedition identifier, so a peer that genuinely restarted
+    // to a counter this machine already took figures at *above* is indistinguishable from a straggler of that run, and is
+    // heard again once its own counter passes that mark. No snapshot, split or packet of 1.19.79 or older changes shape or
+    // meaning - a 1.19.79 peer keeps working exactly as it did, with that one boundary.
+    //
+    // 1.19.80 (second change): the penetration rate - the average number of distinct enemies one hitting pellet passed
+    // through. Only a player's own machine can observe it, so a peer reports its own row directly in a new kind 6 packet
+    // (`PenetrationReport`): its own lookup, the pair (distinct enemies summed over hitting pellets / pellets that hit),
+    // its own run counter, and up to three per-weapon pairs matched by (slot, archetypeId, gearCategory). `SenderRun` is
+    // compared with the handshake and never adopted, the envelope carries the recipient's run, and the receiving inbox
+    // (`PenetrationReportInbox`, bounded at 8 senders) only feeds the display projection of a remote row - a machine
+    // never writes its own row from a report. Same-enemy limbs share one enemy key inside a pellet (counted once) while
+    // one pellet through several enemies counts each and separate pellets count separately; a pellet that hit nothing is
+    // not in the denominator, so the figure is never below 1.00x. A window in which any hitting pellet's target could
+    // not be read is not counted at all (a mixed sample is never guessed from the part that was readable), the figure
+    // shows as a dash and is archived as null + observed:false; a 1.19.79 or older peer sends none of this, so its rows
+    // stay unknown (dash / null), never zero. The HUD pellet column gains a fourth field (`穿透率 / Pierce`), the
+    // settlement board shows the total beside the hit rate and each slot's own rate after its pellet triple, with row
+    // labels that name the new field in both languages on both outcomes, and the score is untouched. The settlement
+    // archive keeps every released key and value exactly as 1.19.79 wrote them (hit rate as the percentage alone,
+    // primary/secondary pellets as the released triple or single dash; keys stay the localised 1.19.79 row names) and
+    // writes the penetration figures only under the new keys `penetration{ total, primary, secondary }` and
+    // `weapons[].penetrationHits / penetrationPellets / penetrationObserved`. SyncSnapshot shape, split packets, kinds
+    // 1-5 and protocol version 8 are unchanged; the new kind rides beside them and an older peer discards it.
+    //
+    // W4 (still 1.19.80): the pair follows the ordinary row a machine already sends that peer for its own seat - after
+    // `HostRows` on a host, after the own snapshot on a client, one pair per peer - and is minted from that same `own`
+    // row and slot selection, so a receiver holding no cached row for the seat yet no longer refuses the first round or
+    // the round after a swap. A cached row for the seat is not proof by itself: `SnapshotCache.TryGetFrom` exposes one
+    // source's copy at exactly one generation, and both the door and the read (`HasOwnRow`) require the row that
+    // peer's own machine stated in the run the pair names - a host's relayed copy, or another generation's copy, cannot
+    // stand in for it. When a peer actually changes generation, or a genuine rollback restart is taken at its word, the
+    // old penetration cache for that sender is dropped (`ConfirmSenderRun` / `ForgetRestartedRun`) and the restarted
+    // peer's own new pair is accepted in its new run. On a rollback adoption inside the same run the superseded higher
+    // counter is remembered as a number never adopted again, so a delayed greeting, row or pair of that superseded run
+    // (numerically higher than the confirmed new counter) cannot overwrite it. Both halves - the newest note and the
+    // past numbers - live in one bounded ledger per sender (one table, at most MaxEvidence=16, a fixed 8-slot ring
+    // for the past numbers); eviction removes the whole ledger, prefers a seat not heard in the current session and
+    // allocates no per-key list, so an evicted lookup coming back is a newcomer and is never ruled by a stale number
+    // left behind in a side table. `CombatSync.SquadTotal` answers its absence cases (host, or client with no host
+    // total and nobody answered) before projecting any rows.
+    //
+    // v8 boundary shared by both changes: the wire has no expedition identifier and each machine counts its own runs
+    // from 1, so a peer that genuinely restarted into a counter this machine already took figures at from above (both
+    // ends restarting and colliding included) is indistinguishable from a straggler of that run and is heard again
+    // only once its own counter passes that mark; the two counters are never compared.
+
+    internal const string Version = "1.19.84";
 }
