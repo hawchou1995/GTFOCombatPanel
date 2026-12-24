@@ -745,7 +745,7 @@ internal static class Release11964Scenarios
     private static CombatPlayer TwoGunSlots()
     {
         var player = new CombatPlayer(0xA11UL);
-        player.Name = "Brav0";
+        player.Name = "A1pha";
         player.Weapon(1, 0, "GearStandard");
         WeaponCombatStats shortShell = player.Weapon(1, 101, "短管霰弹枪", 51, true);
         player.RecordAccuracy(shortShell, 120, 48, 0);

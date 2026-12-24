@@ -16,8 +16,8 @@ internal static partial class Program
         ScenarioRetainedRowsAreDetached();
         ScenarioLocalRowAndAuthority();
         ScenarioChangingFrames();
+        ScenarioProjectionListIsReused();
     }
-
     // ---- fixtures ---------------------------------------------------------------------------------
     private static CombatPlayer[] Seats(ulong seed, int count)
     {
@@ -108,10 +108,10 @@ internal static partial class Program
         // handed out for C. A case that passed only because every projection cloned would prove nothing here.
         frame.Begin();
         List<CombatPlayer> before = exchange.Project(order, seats[0].Lookup, true, frame);
+        CombatPlayer seenBefore = RowFor(before, seats[0].Lookup);
         order.Reverse();                                             // A's seat is now C's
         frame.Begin();
         List<CombatPlayer> after = exchange.Project(order, seats[0].Lookup, true, frame);
-        CombatPlayer seenBefore = RowFor(before, seats[0].Lookup);
         CombatPlayer seenAfter = RowFor(after, seats[0].Lookup);
         order.Reverse();
         Check(first == null && second == null && third == null,
@@ -164,10 +164,10 @@ internal static partial class Program
         // while the frame that follows it - nothing moved - must hand out the very instance it just created.
         frame.Begin();
         List<CombatPlayer> primed = exchange.Project(order, seats[0].Lookup, true, frame);
+        CombatPlayer was = RowFor(primed, seats[1].Lookup);
         seats[1].Weapon(0, 401u, "Renamed again", 34u, true);
         frame.Begin();
         List<CombatPlayer> moved = exchange.Project(order, seats[0].Lookup, true, frame);
-        CombatPlayer was = RowFor(primed, seats[1].Lookup);
         CombatPlayer now = RowFor(moved, seats[1].Lookup);
         frame.Begin();
         List<CombatPlayer> steady = exchange.Project(order, seats[0].Lookup, true, frame);
@@ -235,11 +235,37 @@ internal static partial class Program
         // unchanged across two polls, the frame hands back the same row objects.
         frame.Begin();
         List<CombatPlayer> first = exchange.Project(order, seats[0].Lookup, true, frame);
+        var firstRows = new CombatPlayer[first.Count];
+        for (int index = 0; index < firstRows.Length; index++) firstRows[index] = first[index];
         frame.Begin();
         List<CombatPlayer> second = exchange.Project(order, seats[0].Lookup, true, frame);
-        bool same = first.Count == second.Count && first.Count > 0;
-        for (int index = 0; same && index < first.Count; index++) same = ReferenceEquals(first[index], second[index]);
+        bool same = firstRows.Length == second.Count && second.Count > 0;
+        for (int index = 0; same && index < firstRows.Length; index++) same = ReferenceEquals(firstRows[index], second[index]);
         Check(same,
             "projection frame: an unchanged frame reuses the rows it already owns, so the reuse path is live and not a Clone in disguise");
+    }
+
+    // ---- 7. the returned list itself is reused across frames, never carrying a stale row ---------------------
+    private static void ScenarioProjectionListIsReused()
+    {
+        var exchange = new SquadExchange();
+        var frame = new SquadExchange.ProjectionFrame();
+        CombatPlayer[] seats = Seats(7UL, 3);
+        var firstInput = new List<CombatPlayer> { seats[0], seats[1], seats[2] };
+        frame.Begin();
+        List<CombatPlayer> first = exchange.Project(firstInput, seats[0].Lookup, true, frame);
+        var secondInput = new List<CombatPlayer> { seats[1] };
+        frame.Begin();
+        List<CombatPlayer> second = exchange.Project(secondInput, seats[0].Lookup, true, frame);
+        bool sameList = ReferenceEquals(first, second);
+        bool onlySecondInput = second.Count == 1
+            && second[0] != null && second[0].Lookup == seats[1].Lookup
+            && RowFor(second, seats[0].Lookup) == null && RowFor(second, seats[2].Lookup) == null;
+        List<CombatPlayer> detachedA = exchange.Project(firstInput, seats[0].Lookup, true);
+        List<CombatPlayer> detachedB = exchange.Project(firstInput, seats[0].Lookup, true);
+        bool detachedIndependent = !ReferenceEquals(detachedA, detachedB);
+        Check(sameList && onlySecondInput && detachedIndependent,
+            "projection frame: Begin+Project reuses the returned List, the second frame carries only its own rows, and detached projections keep independent lists ("
+            + "sameList=" + sameList + ", onlySecondInput=" + onlySecondInput + ", detachedIndependent=" + detachedIndependent + ")");
     }
 }

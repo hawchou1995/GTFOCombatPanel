@@ -19,13 +19,20 @@ internal static class ConfigWatcher
     internal static string WatchedScoringPath { get; private set; }
     internal static bool Watching { get { return _watcher != null; } }
 
+    internal static void Stop()
+    {
+        try { _watcher?.Dispose(); } catch { }
+        try { _scoringWatcher?.Dispose(); } catch { }
+        _watcher = _scoringWatcher = null;
+        _ownSavedConfig = _scoringAtSave = WatchedPath = WatchedScoringPath = null;
+        Gate.Consume(long.MaxValue);
+    }
+
     internal static void Watch(ConfigFile config, string extraFile)
     {
         try
         {
-            try { _watcher?.Dispose(); } catch { }
-            try { _scoringWatcher?.Dispose(); } catch { }
-            _watcher = null; _scoringWatcher = null;
+            Stop();
             string path = config != null ? config.ConfigFilePath : null;
             if (string.IsNullOrEmpty(path)) return;
             string directory = Path.GetDirectoryName(path);

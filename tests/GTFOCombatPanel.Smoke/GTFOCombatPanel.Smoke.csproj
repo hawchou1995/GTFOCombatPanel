@@ -73,5 +73,6 @@
     <Compile Include="..\..\ResultVanillaHold.cs" Link="ResultVanillaHold.cs" />
     <Compile Include="..\..\ResultFrameSample.cs" Link="ResultFrameSample.cs" />
     <Compile Include="..\..\SquadSpawns.cs" Link="SquadSpawns.cs" />
+    <Compile Include="..\..\HawCoreLink.cs" Link="HawCoreLink.cs" />
   </ItemGroup>
 </Project>

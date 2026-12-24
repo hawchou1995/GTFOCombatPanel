@@ -77,7 +77,8 @@ try {
     $manifestEntry = $check.GetEntry('manifest.json')
     $reader = [IO.StreamReader]::new($manifestEntry.Open())
     try { $archiveManifest = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
-    if ($archiveManifest.dependencies.Count -ne 1 -or $archiveManifest.dependencies[0] -ne 'BepInEx-BepInExPack_GTFO-3.2.4') {
+    $sourceManifest = Get-Content -Raw -LiteralPath (Join-Path $packageSource 'manifest.json') | ConvertFrom-Json
+    if ($archiveManifest.dependencies.Count -ne 2 -or $archiveManifest.dependencies[0] -ne $sourceManifest.dependencies[0] -or $archiveManifest.dependencies[1] -ne $sourceManifest.dependencies[1]) {
         throw 'Archived manifest contains an unexpected dependency.'
     }
     $dllEntries = @($check.Entries | Where-Object { $_.FullName -match '\.dll$' })
@@ -91,5 +92,7 @@ $sha256 = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
 Write-Host "PACKAGE=$zipPath"
 Write-Host "SHA256=$sha256"
 Write-Host 'PACKAGE_CONTENTS:'
-& tar.exe -tf $zipPath
+$tarExe = Join-Path $env:SystemRoot 'System32\tar.exe'
+if (-not (Test-Path -LiteralPath $tarExe -PathType Leaf)) { $tarExe = 'tar.exe' }
+& $tarExe -tf $zipPath
 if ($LASTEXITCODE -ne 0) { throw "Unable to list archive (exit $LASTEXITCODE)" }

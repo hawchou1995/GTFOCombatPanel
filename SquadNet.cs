@@ -303,11 +303,20 @@ internal static class SquadNet
 
     // Called by GTFO-API on whichever thread it received the event on. Only parsing happens here; the decoded
     // packet is parked for the main thread exactly as the game-channel path parks its own.
+    // The optional API has a process-long registration, so stop dispatching rather than registering twice.
+    private static volatile bool _receiving = true;
+    internal static void SetReceiving(bool enabled)
+    {
+        _receiving = enabled;
+        if (!enabled)
+            while (Queue.TryDequeue(out _)) Interlocked.Decrement(ref _queued);
+    }
+
     private static void OnApiPayload(ulong sender, byte[] payload)
     {
         try
         {
-            if (payload == null || payload.Length == 0) return;
+            if (!_receiving || payload == null || payload.Length == 0) return;
             TryAcceptApiPayload(sender, payload, payload.Length);
         }
         catch (Exception error)
@@ -342,7 +351,7 @@ internal static class SquadNet
         // A payload with no complete header of ours is parsed as it stands, so it stays `Malformed` - counted
         // and reported - instead of being silently ignored or guessed at.
         SquadPacket packet = SquadPackets.Parse(payload, framed > 0 ? framed : available);
-        if (!packet.IsOurs) return false;
+        if (!packet.IsOurs) return HawCoreLink.ConsumeActiveFrame(payload, available);
         Enqueue(packet, sender, true, epoch);
         return true;
     }
@@ -521,7 +530,7 @@ internal static class SquadNet
             // may be larger, so every bound is taken from the size and never from buffer.Length.
             int declared = size > int.MaxValue ? int.MaxValue : (int)size;
             SquadPacket packet = SquadPackets.Parse(buffer, declared);
-            if (!packet.IsOurs) return false;
+            if (!packet.IsOurs) return HawCoreLink.ConsumeActiveFrame(buffer, declared);
             // Ours, so it is consumed here whatever happens next: handing a half-read packet to the game
             // would make it look for a replicator that does not exist.
             claimed = true;
@@ -546,7 +555,7 @@ internal static class SquadNet
 
     private static void Enqueue(in SquadPacket packet, ulong sender, bool viaApi, uint epoch)
     {
-        if (packet.Kind == SquadPacketKind.Foreign) return;
+        if (!_receiving || packet.Kind == SquadPacketKind.Foreign) return;
         // Which transport this peer actually answered on - and only when the packet decoded. A packet the
         // receive path had to refuse (`Malformed`, `Unknown`) still proves the peer is running something that
         // speaks this key and magic, but it proves nothing about which transport can carry a packet this

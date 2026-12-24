@@ -125,7 +125,7 @@ internal static partial class Program
         Check(CombatStatsFormatter.TruncatePlayerName("A😀BCDEF") == "A😀BCDE", "surrogate pairs preserved");
         Check(CombatStatsFormatter.TruncatePlayerName("a\nb\tc") == "abc", "names cannot create new table rows");
         Check(CombatStatsFormatter.TruncatePlayerName("") == "", "empty names are safe");
-        Check(CombatStatsFormatter.TruncatePlayerName("<#fa0>\"<#0ff>Brav0<#f00>\"") == "\"Brav0", "the six element cut of a markup name is the visible text, not the literal tag");
+        Check(CombatStatsFormatter.TruncatePlayerName("<#fa0>\"<#0ff>A1pha<#f00>\"") == "\"A1pha", "the six element cut of a markup name is the visible text, not the literal tag");
         Check(CombatStatsFormatter.TruncatePlayerName("<color=red>Alpha</color>") == "Alpha", "paired colour tags are stripped");
         Check(CombatStatsFormatter.TruncatePlayerName("ab<br>cd") == "abcd", "a line break tag cannot split a table row");
         Check(CombatStatsFormatter.TruncatePlayerName("</color>") == "", "a name that is only markup leaves nothing to print");
@@ -1015,7 +1015,7 @@ internal static partial class Program
         Check(kitReport.Entries[0].Name != kitNames[0], "the board's column order is the score order, not the input order");
 
         // Names are shown whole now; only the markup the game itself would interpret comes off.
-        Check(CombatStatsFormatter.FullPlayerName("<#fa0>\"<#0ff>Brav0<#f00>\"") == "\"Brav0\"", "a full name keeps every visible character and drops only the markup");
+        Check(CombatStatsFormatter.FullPlayerName("<#fa0>\"<#0ff>A1pha<#f00>\"") == "\"A1pha\"", "a full name keeps every visible character and drops only the markup");
         Check(CombatStatsFormatter.FullPlayerName("名字玩家测试完成六七八") == "名字玩家测试完成六七八", "a full name is no longer cut to six elements");
         Check(CombatStatsFormatter.FullPlayerName("a\nb\tc") == "abc", "a full name still cannot start a new table row");
         Check(CombatStatsFormatter.FullPlayerName("1 < 2") == "1 < 2", "a stray angle bracket in a full name stays literal");
@@ -2388,6 +2388,7 @@ internal static partial class Program
         //      bit, which a same-slot/same-id weapon can move underneath a reused row ----------------------------
         Console.WriteLine("---- 1.19.79 (b): a reused display row never prints another player's history ----");
         RunProjectFrameScenarios();
+        RunHawCoreTask2Scenarios();
         Console.WriteLine($"PASS: {_assertions} combat-panel assertions");
     }
     // The same slot arithmetic HudTable.BuildGrid performs at runtime, with every geometry constant

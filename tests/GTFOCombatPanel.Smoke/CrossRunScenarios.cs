@@ -356,6 +356,171 @@ internal static class CrossRunScenarios
             "ledger: inside a kept ledger a past number is refused however often it insists (highest="
                 + bounded.HighestOf(boundedBase) + ")");
 
+        // ---- 16c. Gale 1.19.81: leave to NoLobby and drop back into the same host-run (round 6) ----------
+        // The host never left its run H, and this machine was in the same expedition both times: it reports the
+        // expedition's identifier on entering and again after the leave/rejoin. The host's snapshots of run H
+        // describe this same expedition and have to be taken again, the blow the host applied to this machine
+        // included; a hello, teammate rows or an own row without the host's authority still close nothing. Every
+        // other old-generation packet stays refused exactly as before.
+        const uint RejoinRun = 6u;
+        const string Expedition = "gale-expedition-0006";
+        // Part A (control): a genuinely new host run (H+1) after the same leave/rejoin is still taken.
+        Squad advanced = Squad.Of(Local, Host, PeerB, PeerC);
+        advanced.Begin(Expedition);
+        Deliver(SquadPackets.Hello(Host, RejoinRun, SyncProtocol.Version), Host);
+        Deliver(SquadPackets.Snapshot(HostRowOf(Host, 900.0), RejoinRun, SyncProtocol.Version), Host);
+        Deliver(SquadPackets.Snapshot(HostRowOf(PeerB, 400.0), RejoinRun, SyncProtocol.Version), Host);
+        Deliver(SquadPackets.Snapshot(HostRowOf(PeerC, 300.0), RejoinRun, SyncProtocol.Version), Host);
+        check(advanced.Exchange.CachedRows == 3 && advanced.Exchange.HostAnswered,
+            "control: host run H has 3 cached rows before leaving (cached=" + advanced.Exchange.CachedRows
+            + ", hostAnswered=" + advanced.Exchange.HostAnswered + ")");
+        advanced.Reset();
+        Deliver(SquadPackets.Hello(Host, RejoinRun + 1, SyncProtocol.Version), Host);
+        Deliver(SquadPackets.Snapshot(HostRowOf(Host, 900.0), RejoinRun + 1, SyncProtocol.Version), Host);
+        Deliver(SquadPackets.Snapshot(HostRowOf(PeerB, 400.0), RejoinRun + 1, SyncProtocol.Version), Host);
+        Deliver(SquadPackets.Snapshot(HostRowOf(PeerC, 300.0), RejoinRun + 1, SyncProtocol.Version), Host);
+        check(advanced.Exchange.CachedRows == 3 && advanced.Exchange.HasSnapshot(Host),
+            "control: a genuinely new host run H+1 after leave/rejoin is accepted (cached="
+            + advanced.Exchange.CachedRows + ", hasHostSnapshot=" + advanced.Exchange.HasSnapshot(Host) + ")");
+
+        // Part B (red on 1.19.81): the host stays in the SAME run H while this client leaves to NoLobby and drops in.
+        Squad rejoin = Squad.Of(Local, Host, PeerB, PeerC);
+        rejoin.Begin(Expedition);
+        Deliver(SquadPackets.Hello(Host, RejoinRun, SyncProtocol.Version), Host);
+        Deliver(SquadPackets.Snapshot(HostRowOf(Host, 900.0), RejoinRun, SyncProtocol.Version), Host);
+        Deliver(SquadPackets.Snapshot(HostRowOf(PeerB, 400.0), RejoinRun, SyncProtocol.Version), Host);
+        Deliver(SquadPackets.Snapshot(HostRowOf(PeerC, 300.0), RejoinRun, SyncProtocol.Version), Host);
+        List<CombatPlayer> before = rejoin.Exchange.Project(
+            new List<CombatPlayer> { new CombatPlayer(Local) { Name = "local" } }, Local, false);
+        check(rejoin.Exchange.CachedRows == 3 && before.Count == 4,
+            "rejoin setup: 3 host rows plus the local row before leaving (cached=" + rejoin.Exchange.CachedRows
+            + ", projectedRows=" + before.Count + ")");
+        rejoin.Reset();   // NoLobby: ResetPeers, then Dropin: ResetForExpedition (new local epoch), same expedition id
+        check(rejoin.Exchange.Generation == 2u && rejoin.Exchange.CachedRows == 0 && !rejoin.Exchange.HostAnswered
+              && !rejoin.Exchange.HasHostDamageForLocal,
+            "rejoin setup: the leave/rejoin moved this machine to run 2 with an empty cache (run="
+            + rejoin.Exchange.Generation + ", cached=" + rejoin.Exchange.CachedRows + ", hostAnswered="
+            + rejoin.Exchange.HostAnswered + ")");
+        Deliver(SquadPackets.Hello(Host, RejoinRun, SyncProtocol.Version), Host);
+        bool hostAnswered = rejoin.Exchange.HostAnswered;
+        check(hostAnswered && rejoin.Exchange.CachedRows == 0 && !rejoin.Exchange.HasHostDamageForLocal,
+            "rejoin: the same host run's hello is taken, but a hello alone closes nothing (hostAnswered="
+            + hostAnswered + ", cached=" + rejoin.Exchange.CachedRows + ", hasHostDamageForLocal="
+            + rejoin.Exchange.HasHostDamageForLocal + ")");
+        float rejoinAt = _now;
+        for (int i = 0; i < 6; i++)
+        {
+            At(rejoinAt + 0.7f * (i + 1));
+            Deliver(SquadPackets.Snapshot(HostRowOf(Host, 900.0), RejoinRun, SyncProtocol.Version), Host);
+            Deliver(SquadPackets.Snapshot(HostRowOf(PeerB, 400.0), RejoinRun, SyncProtocol.Version), Host);
+            Deliver(SquadPackets.Snapshot(HostRowOf(PeerC, 300.0), RejoinRun, SyncProtocol.Version), Host);
+        }
+        List<CombatPlayer> rejoinRows = rejoin.Exchange.Project(
+            new List<CombatPlayer> { EstimatedLocal() }, Local, false);
+        CombatPlayer localRow = Find(rejoinRows, Local);
+        check(rejoin.Exchange.CachedRows == 3 && rejoin.Exchange.HasSnapshot(Host) && hostAnswered,
+            "Gale 1.19.81 rejoin same host-run H=" + RejoinRun + ": hostAnswered=" + hostAnswered.ToString().ToLowerInvariant()
+            + " cachedRows=" + rejoin.Exchange.CachedRows + " hasHostSnapshot=" + rejoin.Exchange.HasSnapshot(Host).ToString().ToLowerInvariant()
+            + " projectedRows=" + rejoinRows.Count + " localRow=" + (localRow != null ? "present" : "absent")
+            + " localDamage=" + (localRow != null ? localRow.Total.EnemyDamage.ToString("0.0") : "n/a"));
+        check(!rejoin.Exchange.HasHostDamageForLocal && localRow != null
+              && Math.Abs(localRow.Total.EnemyDamage - 100.0) < 0.01 && localRow.Total.EnemyDamageEstimated,
+            "teammate rows only: the authority has described the other seats and not this one, so local damage estimation stays on (hasHostDamageForLocal="
+            + rejoin.Exchange.HasHostDamageForLocal + ", localDamage="
+            + (localRow != null ? localRow.Total.EnemyDamage.ToString("0.0") : "n/a") + ")");
+
+        // Own rows without the host's authority - damage unobserved, then damage only estimated - are cached like
+        // any row of this run but close nothing either.
+        Deliver(SquadPackets.Snapshot(HostRowOf(Local, 900.0, false, false), RejoinRun, SyncProtocol.Version), Host);
+        Deliver(SquadPackets.Snapshot(HostRowOf(Local, 900.0, true, true), RejoinRun, SyncProtocol.Version), Host);
+        List<CombatPlayer> unauthorised = rejoin.Exchange.Project(
+            new List<CombatPlayer> { EstimatedLocal() }, Local, false);
+        CombatPlayer unauthorisedRow = Find(unauthorised, Local);
+        check(!rejoin.Exchange.HasHostDamageForLocal && unauthorisedRow != null
+              && Math.Abs(unauthorisedRow.Total.EnemyDamage - 100.0) < 0.01,
+            "own rows without authority: neither an unobserved nor an estimated blow closes local damage estimation (hasHostDamageForLocal="
+            + rejoin.Exchange.HasHostDamageForLocal + ", localDamage="
+            + (unauthorisedRow != null ? unauthorisedRow.Total.EnemyDamage.ToString("0.0") : "n/a") + ")");
+
+        // The authoritative blow the host applied to this seat: it closes the estimation and replaces it, never adds to it.
+        Deliver(SquadPackets.Snapshot(HostRowOf(Local, 900.0), RejoinRun, SyncProtocol.Version), Host);
+        List<CombatPlayer> authoritative = rejoin.Exchange.Project(
+            new List<CombatPlayer> { EstimatedLocal() }, Local, false);
+        CombatPlayer authoritativeRow = Find(authoritative, Local);
+        check(rejoin.Exchange.HasHostDamageForLocal && authoritativeRow != null
+              && Math.Abs(authoritativeRow.Total.EnemyDamage - 900.0) < 0.01
+              && !authoritativeRow.Total.EnemyDamageEstimated,
+            "authoritative host damage for this seat closes the estimation and replaces the local estimate instead of adding to it (hasHostDamageForLocal="
+            + rejoin.Exchange.HasHostDamageForLocal + ", localDamage="
+            + (authoritativeRow != null ? authoritativeRow.Total.EnemyDamage.ToString("0.0") : "n/a")
+            + ", estimated=" + (authoritativeRow != null && authoritativeRow.Total.EnemyDamageEstimated) + ")");
+
+        // Same host, a different expedition id: the old host-run rows belong to the expedition this machine left.
+        Squad changed = Squad.Of(Local, Host, PeerB, PeerC);
+        changed.Begin(Expedition);
+        Deliver(SquadPackets.Hello(Host, RejoinRun, SyncProtocol.Version), Host);
+        Deliver(SquadPackets.Snapshot(HostRowOf(Local, 900.0), RejoinRun, SyncProtocol.Version), Host);
+        check(changed.Exchange.CachedRows == 1 && changed.Exchange.HasHostDamageForLocal,
+            "different-id setup: the host's blow for this seat of run H is held under the expedition it was dealt in");
+        changed.Session = "gale-expedition-other";
+        changed.Reset();
+        Deliver(SquadPackets.Hello(Host, RejoinRun, SyncProtocol.Version), Host);
+        Deliver(SquadPackets.Snapshot(HostRowOf(Local, 900.0), RejoinRun, SyncProtocol.Version), Host);
+        Deliver(SquadPackets.Snapshot(HostRowOf(PeerB, 400.0), RejoinRun, SyncProtocol.Version), Host);
+        check(changed.Exchange.CachedRows == 0 && !changed.Exchange.HasSnapshot(Host)
+              && !changed.Exchange.HasHostDamageForLocal && changed.Exchange.Generation == 2u,
+            "a different expedition id under the same host leaves the old host-run rows refused (cached="
+            + changed.Exchange.CachedRows + ", hasHostDamageForLocal=" + changed.Exchange.HasHostDamageForLocal + ")");
+
+        // An empty expedition id restores nothing either.
+        Squad blank = Squad.Of(Local, Host, PeerB, PeerC);
+        blank.Begin(Expedition);
+        Deliver(SquadPackets.Hello(Host, RejoinRun, SyncProtocol.Version), Host);
+        Deliver(SquadPackets.Snapshot(HostRowOf(Local, 900.0), RejoinRun, SyncProtocol.Version), Host);
+        check(blank.Exchange.CachedRows == 1 && blank.Exchange.HasHostDamageForLocal,
+            "empty-id setup: the host's blow for this seat of run H is held under the expedition it was dealt in");
+        blank.Session = string.Empty;
+        blank.Reset();
+        Deliver(SquadPackets.Hello(Host, RejoinRun, SyncProtocol.Version), Host);
+        Deliver(SquadPackets.Snapshot(HostRowOf(Local, 900.0), RejoinRun, SyncProtocol.Version), Host);
+        check(blank.Exchange.CachedRows == 0 && !blank.Exchange.HasHostDamageForLocal,
+            "an empty expedition id under the same host restores no old host-run row (cached="
+            + blank.Exchange.CachedRows + ", hasHostDamageForLocal=" + blank.Exchange.HasHostDamageForLocal + ")");
+
+        // The same expedition id restores the host's old host-run row and nothing of another client's old generation.
+        Squad peerOld = Squad.Of(Local, Host, PeerB, PeerC);
+        peerOld.Begin(Expedition);
+        Deliver(SquadPackets.Hello(PeerB, RejoinRun, SyncProtocol.Version), PeerB);
+        Deliver(SquadPackets.Snapshot(RowOf(PeerB, 400.0, 0, 0, 0, 0), RejoinRun, SyncProtocol.Version), PeerB);
+        check(peerOld.Exchange.CachedRows == 1, "old-generation setup: the other client's run-H row is cached before leaving");
+        peerOld.Reset();
+        Deliver(SquadPackets.Hello(Host, RejoinRun, SyncProtocol.Version), Host);
+        Deliver(SquadPackets.Snapshot(HostRowOf(Host, 900.0), RejoinRun, SyncProtocol.Version), Host);
+        Deliver(SquadPackets.Snapshot(RowOf(PeerB, 400.0, 0, 0, 0, 0), RejoinRun, SyncProtocol.Version), PeerB);
+        check(peerOld.Exchange.CachedRows == 1 && peerOld.Exchange.HasSnapshot(Host) && !peerOld.Exchange.HasSnapshot(PeerB),
+            "same expedition id: the host's old host-run row is restored while another client's old generation is still refused (cached="
+            + peerOld.Exchange.CachedRows + ", hasHost=" + peerOld.Exchange.HasSnapshot(Host) + ", hasPeer="
+            + peerOld.Exchange.HasSnapshot(PeerB) + ")");
+
+        // The real transport queue keeps its own local-run fence: a host row received before the leave/rejoin is not
+        // resurrected by the expedition id, while the same row received after it is restored.
+        Squad queuedHost = Squad.Of(Local, Host, PeerB);
+        queuedHost.Begin(Expedition);
+        Deliver(SquadPackets.Hello(Host, RejoinRun, SyncProtocol.Version), Host);
+        byte[] parkedOwn = SquadPackets.Snapshot(HostRowOf(Local, 900.0), RejoinRun, SyncProtocol.Version);
+        check(SquadNet.TryAccept(parkedOwn, (uint)parkedOwn.Length, Host),
+            "a host row of run H for this seat is queued while this machine is still in run 1");
+        queuedHost.Reset();
+        check(queuedHost.Exchange.Generation == 2u && queuedHost.Exchange.CachedRows == 0
+              && !queuedHost.Exchange.HasHostDamageForLocal,
+            "the real queue still refuses the same-expedition host row received before the reset (cached="
+            + queuedHost.Exchange.CachedRows + ", hasHostDamageForLocal=" + queuedHost.Exchange.HasHostDamageForLocal + ")");
+        Deliver(SquadPackets.Hello(Host, RejoinRun, SyncProtocol.Version), Host);
+        Deliver(SquadPackets.Snapshot(HostRowOf(Local, 900.0), RejoinRun, SyncProtocol.Version), Host);
+        check(queuedHost.Exchange.CachedRows == 1 && queuedHost.Exchange.HasHostDamageForLocal,
+            "while the same host row received after the reset is restored under that expedition id (cached="
+            + queuedHost.Exchange.CachedRows + ", hasHostDamageForLocal=" + queuedHost.Exchange.HasHostDamageForLocal + ")");
+
         // ---- 17. the suite leaves the transport as it found it ----
         SquadNet.OnHello = null;
         SquadNet.OnSnapshot = null;
@@ -400,6 +565,8 @@ internal static class CrossRunScenarios
         internal ulong Local;
         internal ulong Master;
         internal ulong[] Peers = Array.Empty<ulong>();
+        // The expedition's identifier when the test supplies one; null keeps the released behaviour of every older case.
+        internal string Session;
 
         internal bool IsClient { get { return Master != Local; } }
 
@@ -410,6 +577,13 @@ internal static class CrossRunScenarios
             squad.Seat();
             Wire(squad.Exchange);
             return squad;
+        }
+
+        // First entry into the expedition: the roster is seated by `Of`, then the expedition is observed.
+        internal void Begin(string sessionGuid)
+        {
+            Session = sessionGuid;
+            Exchange.ObserveExpedition(sessionGuid);
         }
 
         // The roster is rebuilt from the game's own slot list every frame; this is one of those frames.
@@ -432,6 +606,11 @@ internal static class CrossRunScenarios
             Seat();
             Exchange.ResetPeers();
             Exchange.ResetForExpedition();
+            if (Session != null)
+            {
+                Seat();   // the roster frame that follows the reset, before the expedition is observed again
+                Exchange.ObserveExpedition(Session);
+            }
             SquadNet.Drain();   // anything the reset itself queued is judged against the new run
         }
     }
@@ -451,6 +630,23 @@ internal static class CrossRunScenarios
     {
         SquadNet.TryAccept(packet, (uint)packet.Length, sender);
         SquadNet.Drain();
+    }
+
+    // A row shaped the way the authority's `HostRows` writes one: its measured figures, marked observed, and the
+    // squad total it measured beside them. `authoritative`/`estimated` build the own rows that lack that authority.
+    internal static SyncSnapshot HostRowOf(ulong owner, double damage, bool authoritative = true, bool estimated = false)
+    {
+        var row = new CombatPlayer(owner) { Name = "seat", StatisticsAvailable = true };
+        row.Total.RestoreEnemyDamage(damage, authoritative, estimated);
+        return SyncProtocol.Capture(row, 1, 2, 3, 4, damage, true, false);
+    }
+
+    // This machine's own fallback measurement of a blow it dealt itself: observed, and marked as an estimate.
+    private static CombatPlayer EstimatedLocal()
+    {
+        var row = new CombatPlayer(Local) { Name = "local" };
+        row.Total.RestoreEnemyDamage(100.0, true, true);
+        return row;
     }
 
     internal static SyncSnapshot RowOf(ulong owner, double damage, long supplyUses, long ammo, long tool, long medical,

@@ -557,7 +557,7 @@ public static class CombatStatsFormatter
     };
     public static PanelTextRole TextRoleFor(PanelColumn column) => column == PanelColumn.PlayerName ? PanelTextRole.PlayerName : PanelTextRole.Neutral;
     public static bool IsRightAligned(PanelColumn column) => true;
-    // A Steam name may carry TextMeshPro markup: "<#fa0>\"<#0ff>Brav0<#f00>\"" is a real one, read from a live
+    // A Steam name may carry TextMeshPro markup: "<#fa0>\"<#0ff>A1pha<#f00>\"" is a real one, read from a live
     // session's log. The table draws with rich text switched off, so an unhandled tag prints itself and the six
     // element cut of that name was the literal "<#fa0>". Strip recognised markup first, then cut the visible text.
     private static readonly string[] RichTextTags =

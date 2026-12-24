@@ -9,7 +9,7 @@ namespace HawChow.GTFOCombatPanel.SupplyTests;
 //
 // The recorded 1.19.74 Survival run (2026-12-03 17:45:54) printed
 //
-//   supply utilization: medical, giver="Brav0", effective=5, intended=20, uses=1, mean=25.0%
+//   supply utilization: medical, giver="A1pha", effective=5, intended=20, uses=1, mean=25.0%
 //   one pack application: gives=1, ..., intendedRel=0.2
 //
 // for a squad whose player data says `"health": 25.0`. The native body of `ReceiveAddHealth` (RVA 0x16172F0 in this

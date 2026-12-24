@@ -47,6 +47,14 @@ internal static partial class Program
 
         ulong helloSender = 0, helloOwner = 0;
         SquadNet.OnHello = (sender, generation, owner) => { helloSender = sender; helloOwner = owner; };
+        SquadNet.TryAcceptApiPayload(host, paddedHello, paddedHello.Length);
+        SquadNet.SetReceiving(false);
+        try
+        {
+            SquadNet.TryAcceptApiPayload(host, paddedHello, paddedHello.Length);
+            Check(SquadNet.QueuedCount == 0, "disabling discards pending data and blocks late packets");
+        }
+        finally { SquadNet.SetReceiving(true); }
         int unusableAtStart = SquadNet.UnusablePackets;
         Check(SquadNet.TryAcceptApiPayload(host, paddedHello, paddedHello.Length),
             "F: a padded hello arriving over GTFO-API is still a packet of ours");

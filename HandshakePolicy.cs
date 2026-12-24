@@ -305,6 +305,19 @@ public sealed class HandshakePolicy
 
     // The newest counter this machine ever accepted *figures* at, or 0 when it never took any from that sender.
     public uint HighestOf(ulong lookup) => TryLedger(lookup, out Ledger seen) ? seen.Highest : 0u;
+    // 1.19.82: a client that re-enters the *same* expedition keeps its host and the rows that host already sent, but this
+    // machine's own run counter has moved on by one. The note the host earned in the run just left is the immediate
+    // predecessor of the current run, so it is the same expedition from the sender's side and is re-anchored to the
+    // new run; nothing else is touched - not `Past`, which keeps the numbers this machine already took figures at, and
+    // not any other sender. A note from any run other than `oldEpoch`, or for a host whose ledger holds no figure, is
+    // left exactly as it was and stays fenced by the ordinary rule.
+    internal void RebindEpoch(ulong host, uint oldEpoch, uint newEpoch)
+    {
+        if (oldEpoch == 0U || oldEpoch == newEpoch) return;
+        if (!TryLedger(host, out Ledger seen)) return;
+        if (seen.Highest == 0U || seen.Epoch != oldEpoch) return;
+        seen.Epoch = newEpoch;
+    }
 
     private void Adopt(ulong lookup, Peer peer, uint generation, uint epoch)
     {

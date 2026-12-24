@@ -49,7 +49,7 @@ try {
     Write-Host "EWC_DIR=$ewcDirectory; EWC_PRESENT=$(Test-Path -LiteralPath $selectedEwcDll); BRIDGE_DISABLED=$DisableEwcBridge"
     Write-Host 'Building against the installed GTFO BepInEx and Interop assemblies...'
     $outputPath = $BuildOutputDirectory.TrimEnd('\') + '\'
-    & $DotnetExe build $pluginProject --configuration Release --verbosity minimal "-p:GTFO_DIR=$GTFO_DIR" "-p:EWC_DIR=$ewcDirectory" "-p:OutputPath=$outputPath"
+    & $DotnetExe build $pluginProject --configuration Release --verbosity minimal "-p:GTFO_DIR=$GTFO_DIR" "-p:EWC_DIR=$ewcDirectory" "-p:OutputPath=$outputPath" "-p:DebugType=None" "-p:DebugSymbols=false"
     if ($LASTEXITCODE -ne 0) { throw "Plugin build failed with exit code $LASTEXITCODE" }
     if (-not (Test-Path -LiteralPath $pluginDll -PathType Leaf)) { throw "Build did not produce $pluginDll" }
     & (Join-Path $PSScriptRoot 'Test-ScoutHookSafety.ps1') -PluginDll $pluginDll -CecilDll (Join-Path $GTFO_DIR 'BepInEx\core\Mono.Cecil.dll')
@@ -74,6 +74,9 @@ try {
     Write-Host 'Running production config file watcher tests...'
     & $DotnetExe run --project (Join-Path $projectRoot 'tests\GTFOCombatPanel.ConfigWatcher\GTFOCombatPanel.ConfigWatcher.csproj') --configuration Release --verbosity minimal "-p:GTFO_DIR=$GTFO_DIR"
     if ($LASTEXITCODE -ne 0) { throw "Config watcher tests failed with exit code $LASTEXITCODE" }
+    Write-Host 'Running HawCore global settings wiring tests...'
+    & $DotnetExe run --project (Join-Path $projectRoot 'tests\GTFOCombatPanel.GlobalSettings\GTFOCombatPanel.GlobalSettings.csproj') --configuration Release --verbosity minimal "-p:GTFO_DIR=$GTFO_DIR"
+    if ($LASTEXITCODE -ne 0) { throw "Global settings tests failed with exit code $LASTEXITCODE" }
     # The supply suite reads the DLL this run just built (`PANEL_DLL`): `DisinfectionWiringScenarios` whitelists every
     # call in the give's open/close, the two installed slots and the healer's guard, which is the positive constraint the
     # source-shape gates below cannot make.
@@ -93,8 +96,10 @@ try {
     if ($manifest.name -ne 'CombatPanel' -or $manifest.version_number -ne $pluginVersion) {
         throw "Thunderstore package name/version mismatch: the manifest says '$($manifest.version_number)', the plugin says '$pluginVersion'."
     }
-    if ($manifest.dependencies.Count -ne 1 -or $manifest.dependencies[0] -ne 'BepInEx-BepInExPack_GTFO-3.2.4') {
-        throw 'Package must depend on the BepInEx GTFO pack only.'
+    $hawManifest = Join-Path (Split-Path $projectRoot -Parent) 'HawCore/Thunderstore/manifest.json'
+    $hawVersion = if (Test-Path -LiteralPath $hawManifest) { (Get-Content -Raw -LiteralPath $hawManifest | ConvertFrom-Json).version_number } else { '1.1.5' }
+    if ($manifest.dependencies.Count -ne 2 -or $manifest.dependencies[0] -ne 'BepInEx-BepInExPack_GTFO-3.2.4' -or $manifest.dependencies[1] -ne "HawChow-HawCore-$hawVersion") {
+        throw "Package must depend on the BepInEx GTFO pack and HawChow-HawCore-$hawVersion."
     }
     if ($manifest.description.Length -gt 256) {
         throw "Thunderstore rejects a manifest description longer than 256 characters; this one is $($manifest.description.Length)."
@@ -299,11 +304,11 @@ try {
     $localPathUsesTheBalance = $trackerCode.Contains('Budget.Charge(limb.m_base.Pointer, OwnerPointer(limb.m_base), player, weapon, scout,') -and `
         $trackerCode.Contains('LocalOutgoingRule.Amount(healthBefore, healthAfter, dam), measured,') -and `
         -not $trackerCode.Contains('float amount = (float)LocalOutgoingRule.Amount(')
-    $ewcPathUsesTheBalance = $trackerCode.Contains('bool client = !SNet.IsMaster && !CombatSync.HostRunsMod;') -and `
+    $ewcPathUsesTheBalance = $trackerCode.Contains('bool client = !SNet.IsMaster && !CombatSync.HostHasDamageForLocal;') -and `
         $trackerCode.Contains('amount = Budget.Charge(target.Pointer, OwnerPointer(target), sample.Player, sample.Weapon, scout,') -and `
         $trackerCode.Contains('sample.HealthBefore, healthAfter, residual, measured, out withdrawn);')
-    $hostAuthorityKept = ([regex]::Matches($trackerCode, [regex]::Escape('if (SNet.IsMaster || CombatSync.HostRunsMod) return;'))).Count -eq 1 -and `
-        ([regex]::Matches($trackerCode, [regex]::Escape('bool client = !SNet.IsMaster && !CombatSync.HostRunsMod;'))).Count -eq 1
+    $hostAuthorityKept = ([regex]::Matches($trackerCode, [regex]::Escape('if (SNet.IsMaster || CombatSync.HostHasDamageForLocal) return;'))).Count -eq 1 -and `
+        ([regex]::Matches($trackerCode, [regex]::Escape('bool client = !SNet.IsMaster && !CombatSync.HostHasDamageForLocal;'))).Count -eq 1
     $pendingSpawnConsumedFirst = ([regex]::Matches($trackerCode, [regex]::Escape('ConsumePendingSpawn('))).Count -eq 3 -and `
         $trackerCode.Contains('private static void ConsumePendingSpawn(Dam_EnemyDamageBase damage)') -and `
         $trackerCode.Contains('!PendingEnemySpawns.Take(damage.Owner.Pointer)') -and `

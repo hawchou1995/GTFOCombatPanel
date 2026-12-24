@@ -6,7 +6,7 @@ namespace HawChow.GTFOCombatPanel;
 //
 // THE HEALTH PACK. The recorded 1.19.74 Survival run (2026-12-03 17:45:54, `LogOutput.log:2728-2729`) printed
 //
-//   supply utilization: medical, giver="Brav0", effective=5, intended=20, uses=1, mean=25.0%
+//   supply utilization: medical, giver="A1pha", effective=5, intended=20, uses=1, mean=25.0%
 //   one pack application: gives=1, creditedReceivers=1, ..., intendedRel=0.2
 //
 // against a squad whose player data (`GameData_PlayerDataBlock_bin.json`) says `"health": 25.0`, and the receiver

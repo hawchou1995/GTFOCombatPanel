@@ -55,7 +55,7 @@ namespace SNetwork
 }
 namespace HawChow.GTFOCombatPanel
 {
-    internal static class Plugin { internal static readonly TestLogger Logger = new TestLogger(); }
+    internal static class Plugin { internal static bool Running = true; internal static readonly TestLogger Logger = new TestLogger(); }
     internal sealed class TestLogger
     {
         internal void LogWarning(string message) => Console.WriteLine("TRANSPORT_WARNING: " + message);

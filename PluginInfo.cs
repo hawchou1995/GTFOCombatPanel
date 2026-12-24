@@ -487,5 +487,9 @@ internal static class PluginInfo
     // ends restarting and colliding included) is indistinguishable from a straggler of that run and is heard again
     // only once its own counter passes that mark; the two counters are never compared.
 
-    internal const string Version = "1.19.84";
+    // 1.19.87: F8 is visibility only. The toggle writes ShowPanel/ShowResultOverlay and saves; HawCore's
+    // poller echoes that save back as ConfigReloaded, and ApplyConfig used to invalidate the HUD anchor and
+    // settlement board on every echo, so each show waited out a fresh anchor settle round. The layout
+    // signature ignores those two switches; real geometry/layout edits still re-anchor as before.
+    internal const string Version = "1.19.87";
 }

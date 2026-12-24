@@ -51,6 +51,7 @@ internal static class EwcDamageBridge
     }
     private static void Observe(string kind, bool before, object[] args)
     {
+        if (!Plugin.Running) return;
         try
         {
             var enemy = args[1] as EnemyAgent;

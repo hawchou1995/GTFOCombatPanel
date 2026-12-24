@@ -79,6 +79,14 @@ internal static class CombatSync
     private static bool _shareApplied;
     // Guards `BindDiscoveryConfig` against being re-entered from the two appliers it calls.
     private static bool _binding;
+    // The id of the expedition this machine is in, read from the game once per expedition and handed to the
+    // exchange every tick while a level is up. Reading the IL2CPP static is not free and may throw while the
+    // game is still loading it, so the value is cached here, cleared by `ResetExpedition`, and an empty or
+    // failed read is retried at most once a second. The id is never logged.
+    private const float SessionGuidRetrySeconds = 1f;
+    private static string _sessionGuid;
+    private static bool _sessionGuidRead;
+    private static float _sessionGuidNextTry;
 
     private static int PrimarySlot => (int)InventorySlot.GearStandard;
     private static int SpecialSlot => (int)InventorySlot.GearSpecial;
@@ -95,9 +103,15 @@ internal static class CombatSync
     internal static uint GenerationOf(ulong lookup) => Exchange.GenerationOf(lookup);
 
     // True when the host of this session is known to run this mod: it answered a greeting, which is the
-    // only evidence there is. A host that runs no mod never answers, so its clients fall back to measuring
-    // their own blows locally - the same split Dinorush's StatDisplay makes on MasterHasMod.
+    // only evidence there is. This is a handshake only and does not mean this machine's own statistics
+    // have arrived; the local damage fallbacks use `HostHasDamageForLocal` instead.
     internal static bool HostRunsMod => SNet.IsMaster || Exchange.HostAnswered;
+
+    // True when authoritative enemy damage for this machine's own row is actually available: this machine is
+    // the host and measures every blow itself, or the host has delivered damage for the local row through the
+    // exchange. A host having answered a greeting (`HostRunsMod`) is only a handshake and does not by itself
+    // mean this machine's own statistics arrived, so local fallbacks key off this gate instead.
+    internal static bool HostHasDamageForLocal => SNet.IsMaster || Exchange.HasHostDamageForLocal;
 
     // The squad total the board divides by. A host that runs this mod states its own; a lobby whose host
     // runs none never will, so the total is then every row the exchange could actually reach - this
@@ -336,6 +350,10 @@ internal static class CombatSync
         // The level clock and its two latches describe the expedition that just ended, so they go with the
         // evidence: the next level starts its own clock whether or not a lobby and a generation ran between.
         LevelClock.Forget();
+        // A new expedition has a new session id, so the cached one from the previous run must not be reused.
+        _sessionGuid = null;
+        _sessionGuidRead = false;
+        _sessionGuidNextTry = 0f;
         SquadNet.ResetRoutes();
         Exchange.Configure(OwnLookup(), PrimarySlot, SpecialSlot, ClassSlot, MeleeSlot);
         Exchange.ResetForExpedition();
@@ -403,6 +421,18 @@ internal static class CombatSync
             if (local == 0UL) return;
             Exchange.Configure(local, PrimarySlot, SpecialSlot, ClassSlot, MeleeSlot);
             Exchange.SetRoster(Roster(local), master);
+            // The expedition this tick belongs to is recorded before any received packet is handled, so a row
+            // sent for another run is not taken for this one. Only a level has a session to observe; the id is
+            // cached by `SessionGuid` and a failed read leaves the previous value (none) in place.
+            if (state == eGameStateName.InLevel)
+            {
+                string sessionGuid = SessionGuid(now);
+                if (sessionGuid != null)
+                {
+                    try { Exchange.ObserveExpedition(sessionGuid); }
+                    catch (Exception error) { Plugin.Logger.LogWarning("squad sync expedition observe failed once and was skipped: " + error.Message); }
+                }
+            }
             // The roster this tick now trusts is the one the deferred hellos are judged against. A hello can reach
             // this machine in the same frame the player who sent it was slotted, and it was refused a moment ago by
             // the roster of the previous frame ("the sender is not in this squad's roster"); it is re-judged here,
@@ -450,6 +480,28 @@ internal static class CombatSync
         {
             Plugin.Logger.LogWarning("squad sync tick failed once and was skipped: " + error.Message);
         }
+    }
+
+    // The game's session id for the expedition in progress, or null while it has not been read yet. The
+    // IL2CPP static is read at most once per expedition, and an empty read or an exception is retried no
+    // more than once a second. Failure is silent and never throws out to the tick.
+    private static string SessionGuid(float now)
+    {
+        if (!_sessionGuidRead && now >= _sessionGuidNextTry)
+        {
+            _sessionGuidNextTry = now + SessionGuidRetrySeconds;
+            try
+            {
+                string guid = RundownManager.SessionGUID;
+                if (!string.IsNullOrEmpty(guid))
+                {
+                    _sessionGuid = guid;
+                    _sessionGuidRead = true;
+                }
+            }
+            catch (Exception) { }
+        }
+        return _sessionGuid;
     }
 
     // The squad as the game's own slot list describes it, which is the only authority this mod trusts.

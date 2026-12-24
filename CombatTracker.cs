@@ -91,6 +91,14 @@ internal static class CombatTracker
     }
 
     internal static double? SquadEnemyDamage => SquadEnemyDamageOf(CombatSync.DisplayRows());
+    // A stopped panel sees no level transitions. Do not reuse the old ledgers if the expedition changed.
+    internal static void ForgetPausedRun()
+    {
+        Lifecycle.ShouldReset("NoLobby");
+        _inResults = false;
+        ClearMeasurements(eGameStateName.NoLobby);
+    }
+
     internal static void ObserveState(eGameStateName state)
     {
         bool results = state == eGameStateName.ExpeditionSuccess || state == eGameStateName.ExpeditionFail;
@@ -112,6 +120,11 @@ internal static class CombatTracker
             if (state == eGameStateName.InLevel) Tick();
             return;
         }
+        ClearMeasurements(state);
+    }
+
+    private static void ClearMeasurements(eGameStateName state)
+    {
         EwcDamageBridge.Reset();
         Store.Reset(); ToolStatsTracker.Reset(); Colors.Clear(); PendingRemoteShots.Clear(); ActiveFire = null;
         ResultRows.Clear(); EnemyCredits.Clear(); Budget.Clear();

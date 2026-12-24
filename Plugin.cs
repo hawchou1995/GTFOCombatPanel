@@ -12,10 +12,14 @@ using UnityEngine;
 namespace HawChow.GTFOCombatPanel;
 
 [BepInPlugin(PluginInfo.Guid, PluginInfo.Name, PluginInfo.Version)]
+// Task 2: HawCore is optional; when present BepInEx orders its load before CombatPanel so the probe finds it.
+[BepInDependency(HawCoreLink.HawCorePluginGuid, BepInDependency.DependencyFlags.SoftDependency)]
 public sealed class Plugin : BasePlugin
 {
     internal static Plugin Instance;
     internal static ManualLogSource Logger;
+    // HawCore 全局设置接线后，对外统一返回生效配置（全局返回配置或原 Config），保证 Instance.Config 与原 Config 一致。
+    public new ConfigFile Config => PanelGlobalSettings.Current ?? base.Config;
     internal static ConfigEntry<bool> ShowPanel, ShowResults, AnchorToFlashlight;
     internal static ConfigEntry<float> PositionX, PositionY, OffsetX, OffsetY, FontSize, PanelOpacity, ResultsOffsetX, ResultsOffsetY;
     internal static ConfigEntry<bool> ShowDamage, ShowFriendlyFire, ShowAccuracy, ShowWeakspot, ShowProjectiles;
@@ -36,17 +40,31 @@ public sealed class Plugin : BasePlugin
     internal static ConfigEntry<bool> ShowResultOverlay, ShowSuccessArtifacts, ShowSuccessPlayerReports, SupportOtherTools, ScoringFileEnabled;
     internal static ConfigEntry<string> SupportExcludedTools;
     internal static readonly List<PanelColumn> VisibleColumns = new List<PanelColumn>();
+    // Task 2: optional HawCore tie-in. Null until Load probes for a loaded HawCore; absent/refused
+    // attaches as a logged degradation and the existing v8 path is untouched.
+    internal static HawCoreLink HawCore;
 
     // The last good scoring file. Null means the file was never usable and the .cfg values stand, which is
     // exactly what a build with no JSON does.
     internal static ScoringSettings Scoring { get; private set; }
     internal static string ScoringPath { get; private set; }
     private static bool _persistingToggle;
+    // The non-visibility config signature ApplyConfig last applied. An F8 toggle's own save is echoed back
+    // by HawCore's config poller as ConfigReloaded; without this guard that echo re-anchored the HUD.
+    private static string _appliedLayoutSignature;
+    private static volatile bool _panelRunning;
+    internal static bool Running => _panelRunning;
+    private Harmony _panelHarmony;
+    private PanelBehaviour PanelComponent;
+    private string _pausedRun;
+    private bool _wasStopped;
 
     public override void Load()
     {
         Instance = this;
         Logger = Log;
+        // HawCore 全局设置接线：HawCore 存在时使用其返回的 ConfigFile 与 Active；缺席或失败时为原 Config。
+        ConfigFile Config = PanelGlobalSettings.Resolve(base.Config, Logger, out bool panelEnabled);
         LanguageConfig = Config.Bind("General", "Language", "zh", "面板语言：zh = 中文（默认），en = 英文。zh-CN、cn 与 English 等拼写同样接受。");
         DensityConfig = Config.Bind("General", "Density", "compact", "表格紧凑度：compact（默认，占地最小）、normal、spacious。");
         ShowPanel = Config.Bind("Panel", "ShowPanel", true, "远征期间显示战斗表格。");
@@ -139,15 +157,101 @@ public sealed class Plugin : BasePlugin
         SupportOtherTools = Config.Bind("Scoring", "SupportOtherTools", true, "把任何其它非空工具都当作辅助套件，模改的无伤害工具无需点名即可纳入。排除名单仍然优先。");
         ScoringFileEnabled = Config.Bind("Scoring", "ScoringFile", true, "从游戏自身持久数据目录读取 CombatPanel-config/scoring.json（仅当那里没有时才会一次性导入插件目录里的副本）：十三项权重、启用指标、血量阈值、救援下限、命中率置信、角色加成、睡眠击杀倍率与每句结算称号。ToolEfficiency 显示工具使用数据，但评分仍然是扫描首次标记数。FriendlyFire 惩罚友伤伤害与致倒事故。MeleeKills 与 ScoutKills 按其击杀数计分；近战伤害仍显示在既有 GearMelee 行。SleepingKillMultiplier（1-10，默认 2）奖励打在仍沉睡敌人身上的击杀；状态读不出的击杀按清醒计。Titles 为每句称号携带一对 Title/Description：三档击杀与总伤害各有独立称号，负面称号（Downs、FriendlyFire）按惩罚严重度授予全队最严重者。与出厂完全一致的条目继续跟随 Language 设置。无效文件保留上一次有效副本并回退 .cfg 值；用户文件从不被覆盖——包更新也绝不替换稳定副本——两个来源都在主线程热重载。");
 
-        Config.SettingChanged += (sender, args) => { if (!_persistingToggle) ApplyConfig(); };
-        Config.ConfigReloaded += (sender, args) => ApplyConfig();
+        StaggerNeedsAttack = Config.Bind("Scoring", "StaggerNeedsAttack", true, "仅当伤害落下的瞬间敌人的攻击正在进行且尚未结束时才计一次硬直。击杀绝不算作打断——无论游戏为它报告哪种受击反应——夺走敌人最后一滴血的一击也不算。设 false 则计入任何到达该行的受击反应。");
+        PanelGlobalSettings.AttachEnabledHook(OnPanelEnabledChanged);
+        Config.SettingChanged += OnSettingsChanged;
+        Config.ConfigReloaded += OnSettingsReloaded;
+        if (!panelEnabled)
+        {
+            Logger.LogInfo($"{PluginInfo.Name} {PluginInfo.Version} disabled in HawCore settings (active=false); settings bound at {PanelGlobalSettings.Current?.ConfigFilePath}; business loading skipped.");
+            return;
+        }
+        StartPanel();
+    }
+
+    private void OnSettingsChanged(object sender, SettingChangedEventArgs args)
+    {
+        if (_panelRunning && !_persistingToggle) ApplyConfig();
+    }
+
+    private void OnSettingsReloaded(object sender, EventArgs args)
+    {
+        if (_panelRunning) ApplyConfig();
+    }
+
+    private void OnPanelEnabledChanged(bool enabled)
+    {
+        if (enabled) StartPanel();
+        else StopPanel();
+    }
+
+    private static string CurrentRun()
+    {
+        try { return RundownManager.SessionGUID; }
+        catch { return null; }
+    }
+
+    private void StartPanel()
+    {
+        if (_panelRunning) return;
+        try
+        {
+            if (_wasStopped && (string.IsNullOrEmpty(_pausedRun) || _pausedRun != CurrentRun()))
+                CombatTracker.ForgetPausedRun();
+            _wasStopped = false;
+            InstallPanel();
+            _panelRunning = true;
+            SquadNet.SetReceiving(true);
+        }
+        catch
+        {
+            StopPanel();
+            throw;
+        }
+    }
+
+    private void StopPanel()
+    {
+        if (!_panelRunning && _panelHarmony == null && !ConfigWatcher.Watching) return;
+        _panelRunning = false;
+        _appliedLayoutSignature = null;
+        _pausedRun = CurrentRun();
+        _wasStopped = true;
+        SquadNet.SetReceiving(false);
+        ConfigWatcher.Stop();
+        if (PanelComponent != null)
+        {
+            PanelComponent.enabled = false;
+            UnityEngine.Object.Destroy(PanelComponent);
+            PanelComponent = null;
+        }
+        var harmony = _panelHarmony;
+        _panelHarmony = null;
+        if (harmony != null) harmony.UnpatchSelf();
+        ResultsDisplay.Refresh(eGameStateName.Lobby);
+        EwcProjectileBridge.ResetExpedition();
+        EwcDamageBridge.Reset();
+    }
+
+    public override bool Unload()
+    {
+        PanelGlobalSettings.DetachEnabledHook(OnPanelEnabledChanged);
+        Config.SettingChanged -= OnSettingsChanged;
+        Config.ConfigReloaded -= OnSettingsReloaded;
+        StopPanel();
+        Instance = null;
+        return true;
+    }
+
+    private void InstallPanel()
+    {
+
         // The scoring file has to be resolved before the watcher is armed, because the watcher watches it too.
         LoadScoringFile();
         ResultsSaver.Initialize();
         ConfigWatcher.Watch(Config, ScoringPath);
         ApplyConfig();
-        StaggerNeedsAttack = Config.Bind("Scoring", "StaggerNeedsAttack", true, "仅当伤害落下的瞬间敌人的攻击正在进行且尚未结束时才计一次硬直。击杀绝不算作打断——无论游戏为它报告哪种受击反应——夺走敌人最后一滴血的一击也不算。设 false 则计入任何到达该行的受击反应。");
-        var harmony = new Harmony(PluginInfo.Guid);
+        var harmony = _panelHarmony = new Harmony(PluginInfo.Guid);
 
         harmony.PatchAll();
         // 1.19.41: the medical pack bracket is resolved by name, so an interop drift reports an unavailable
@@ -158,8 +262,9 @@ public sealed class Plugin : BasePlugin
         // missing target is one diagnostic line that says the medical figure stays unknown, never a failed load.
         PackChargePatches.Install(harmony);
         EwcProjectileBridge.EnsureInitialized();
-        AddComponent<PanelBehaviour>();
+        PanelComponent = AddComponent<PanelBehaviour>();
         CombatSync.Register();
+        HawCore ??= HawCoreLink.Attach(HawCoreLink.Discover, PluginInfo.Version, (int)SyncProtocol.Version, message => Logger.LogInfo(message));
         foreach (MethodBase method in harmony.GetPatchedMethods())
         {
             var info = Harmony.GetPatchInfo(method);
@@ -297,7 +402,7 @@ public sealed class Plugin : BasePlugin
     // out.
     internal static void PersistToggle(bool visible)
     {
-        ConfigFile file = Instance?.Config;
+        ConfigFile file = PanelGlobalSettings.Current;
         bool autoSave = file != null && file.SaveOnConfigSet;
         try
         {
@@ -338,8 +443,19 @@ public sealed class Plugin : BasePlugin
 
     // Rebuilt on every config change. The player name is the row label and is always
     // present; every data column is optional.
-    internal static void ApplyConfig()
+    internal static void ApplyConfig() => ApplyConfig(forceInvalidate: false);
+
+    private static void ApplyConfig(bool forceInvalidate)
     {
+        // F8 saves only the two visibility switches. HawCore's poller then reloads that same file and raises
+        // ConfigReloaded back into here; treating that echo as a layout edit unlocked the anchor and made the
+        // table wait out a fresh 5-sample settle round on every show. Only a change outside those switches
+        // invalidates the HUD anchor or the settlement board; the values below are still applied every time,
+        // so a scoring-file hot reload keeps its weights and titles. A real config watcher reload forces the
+        // invalidation exactly as before.
+        string layoutSignature = ConfigLayoutPolicy.Signature(PanelGlobalSettings.Current);
+        bool layoutChanged = forceInvalidate || ConfigLayoutPolicy.RequiresInvalidation(_appliedLayoutSignature, layoutSignature);
+        _appliedLayoutSignature = layoutSignature;
         CombatStrings.Language = LanguageConfig != null ? LanguageConfig.Value : "zh";
         var columns = PanelColumns.Compose(
             ShowDamage == null || ShowDamage.Value,
@@ -349,11 +465,14 @@ public sealed class Plugin : BasePlugin
             ShowProjectiles == null || ShowProjectiles.Value);
         VisibleColumns.Clear();
         VisibleColumns.AddRange(columns);
-        PanelBehaviour.InvalidateLayout();
-        // A configuration change may have moved the scoring, the thresholds or the vanilla-block flags, so
-        // the settlement board drops its cached layout. An ordinary counter update does not come through
-        // here, so the board keeps the position and size it was measured with while the figures change.
-        ResultsDisplay.Invalidate();
+        if (layoutChanged)
+        {
+            PanelBehaviour.InvalidateLayout();
+            // A configuration change may have moved the scoring, the thresholds or the vanilla-block flags, so
+            // the settlement board drops its cached layout. An ordinary counter update does not come through
+            // here, so the board keeps the position and size it was measured with while the figures change.
+            ResultsDisplay.Invalidate();
+        }
         // A .cfg edit of the three kill-tier weights takes effect on the next hot reload even when the
         // scoring file is off; when it is on, ApplyKillWeights reads the file's values instead. The
         // settlement sentences are re-installed here too, because a language change and a scoring-file
@@ -371,10 +490,10 @@ public sealed class Plugin : BasePlugin
         if (!ConfigWatcher.ConsumeReload()) return;
         try
         {
-            ConfigFile file = Instance != null ? Instance.Config : null;
+            ConfigFile file = PanelGlobalSettings.Current;
             if (file != null) file.Reload();
             LoadScoringFile();
-            ApplyConfig();
+            ApplyConfig(forceInvalidate: true);
             Logger?.LogInfo($"[HOTRELOAD] config reloaded; language={CombatStrings.Language}; density={Density.Name}; columns={DescribeColumns()}; panelOpacity={DescribePanelOpacity()}; scoring weights={(Scoring != null ? "scoring.json" : "cfg fallback")}; the table is rebuilt and repositioned from the new settings.");
         }
         catch (Exception error)

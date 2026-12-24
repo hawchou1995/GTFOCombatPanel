@@ -55,7 +55,7 @@ internal static class Release11978Scenarios
         // ---- 1. the red: the recorded round, before any grouping arrives ----
         // The two scanner rows reached this client from the host (the two owners never answered its greetings), so their
         // marks are here and their activation count is not.
-        ImpactEntry before = ScannerEntry("扫描员甲", uses: 0, usesKnown: false, firstMarks: 221, marks: 349);
+        ImpactEntry before = ScannerEntry("普瑞赛斯", uses: 0, usesKnown: false, firstMarks: 221, marks: 349);
         check(Cell(before) == "~扫描 — 次 / 首次 221 只 / 累计 349 只",
             "1.19.77 shape: a relayed scanner row prints its marks and leaves the activation count as the dash, exactly as the recorded Toa round did: " + Cell(before));
 
@@ -87,7 +87,7 @@ internal static class Release11978Scenarios
         check(toldA == 2, "the client answers the grouping the host formed for that row: " + toldA);
 
         // What the settlement projection does with it: the figure fills the slot, marked as an estimate.
-        ImpactEntry after = ScannerEntry("扫描员甲", uses: 0, usesKnown: false, firstMarks: 221, marks: 349);
+        ImpactEntry after = ScannerEntry("普瑞赛斯", uses: 0, usesKnown: false, firstMarks: 221, marks: 349);
         after.Input.ScanRoundsEstimated = toldA;
         after.Input.ScanRoundsEstimatedSecondHand = toldA > 0;
         check(Cell(after) == "~扫描 2 次 / 首次 221 只 / 累计 349 只",
@@ -115,10 +115,10 @@ internal static class Release11978Scenarios
         var reported = new ImpactCounters { ScanUses = 2 };
         check(Told(client, reported, ScannerA) == 0,
             "and a positive count that player's machine reported wins over the grouping as well");
-        ImpactEntry zero = ScannerEntry("Brav0", uses: 0, usesKnown: true, firstMarks: 2, marks: 4);
+        ImpactEntry zero = ScannerEntry("A1pha", uses: 0, usesKnown: true, firstMarks: 2, marks: 4);
         check(Cell(zero) == "~扫描 0 次 / 首次 2 只 / 累计 4 只",
             "a counted zero prints as a zero, not as the dash: " + Cell(zero));
-        check(Cell(ScannerEntry("Brav0", 0, true, 0, 0)) == "扫描 0 次 / 首次 0 只 / 累计 0 只",
+        check(Cell(ScannerEntry("A1pha", 0, true, 0, 0)) == "扫描 0 次 / 首次 0 只 / 累计 0 只",
             "and with no marks behind it the same counted zero prints without an estimate marker");
 
         // ---- 5. the measured bit travels, and a relay may not claim it ----
@@ -479,7 +479,7 @@ internal static class Release11978Scenarios
             "a short body is refused rather than decoded through the bytes that did arrive");
 
         // ---- 9. with no grouping the row is exactly what it was ----
-        ImpactEntry untouched = ScannerEntry("P2", uses: 0, usesKnown: false, firstMarks: 369, marks: 457);
+        ImpactEntry untouched = ScannerEntry("4N", uses: 0, usesKnown: false, firstMarks: 369, marks: 457);
         check(Cell(untouched) == "~扫描 — 次 / 首次 369 只 / 累计 457 只",
             "a host that answered nothing sends nothing, and the row keeps the dash it printed before this release: " + Cell(untouched));
         check(Cell(ScannerEntry("none", 0, false, 0, 0)) == "扫描 — 次 / 首次 — 只 / 累计 — 只",

@@ -185,6 +185,15 @@ internal sealed class SquadExchange
     // How many human peers the last tick sent nothing to, so the diagnostic says it once per change
     // rather than once per frame.
     private int _withheldPeers = -1;
+    // 1.19.82: the expedition this machine last recognised in the level - its non-empty session GUID, the host the roster
+    // named and the local run counter at that moment. Kept across `ResetPeers` and `ResetForExpedition` (they reset the
+    // association, not this record): a client that re-enters the *same* expedition has bumped its own run counter by
+    // one, and the host it left behind will never send a counter this machine can accept until it rebinds the note
+    // that host earned in the immediately previous run. `_expeditionGuid` is null until a non-empty GUID is observed.
+    private string _expeditionGuid;
+    private ulong _expeditionHost;
+    private uint _expeditionGeneration;
+    private bool _hasExpedition;
 
     // 1.19.43: one late greeting for this expedition's host, from a client that has already spent its whole bounded
     // probe on it.
@@ -306,6 +315,66 @@ internal sealed class SquadExchange
     // 1.19.80: the highest counter this machine ever took *figures* from that sender, kept across the resets a lobby, a new
     // expedition and a change of host perform. Read by the suite and by nothing in the display path.
     internal uint FigureAnchorOf(ulong lookup) => Handshake.HighestOf(lookup);
+
+    // 1.19.82: called after every successful `SetRoster` in the real level with the expedition's session GUID. A
+    // non-empty GUID is remembered together with the host the roster named and this machine's run counter; the record
+    // is kept across `ResetPeers` and `ResetForExpedition`, neither of which touches it.
+    //
+    // One case has to act: a CLIENT that re-enters the expedition it has just left. The local run counter moved on by
+    // exactly one in `ResetForExpedition`, while the host - which never changed expedition - keeps sending the row it
+    // already sent, at its own counter that this machine took in the run it left. The ledger note of that old run
+    // fences every packet from that host, so the re-entered expedition would stay silent until the host's counter
+    // rose above the note - which it never does inside the same expedition. Only when the remembered record is the
+    // immediately preceding generation, names the same non-empty expedition GUID, the same non-zero host (never the
+    // vanilla-host placeholder) and this machine is now a client, is the host's note re-anchored to the current
+    // generation (`HandshakePolicy.RebindEpoch`). Every other case - another expedition, another host, the host's own
+    // re-entry, a gap of more than one generation - leaves the ledger as it was; the existing fence and local epoch
+    // stand.
+    internal void ObserveExpedition(string sessionGuid)
+    {
+        if (string.IsNullOrEmpty(sessionGuid)) return;
+        if (_hasExpedition
+            && _expeditionGuid == sessionGuid
+            && _expeditionHost != 0UL
+            && _expeditionHost == _master
+            && _master != PlaceholderAuthority
+            && !_localIsMaster
+            && _expeditionGeneration != 0U
+            && _expeditionGeneration == unchecked(_generation - 1U))
+            Handshake.RebindEpoch(_master, _expeditionGeneration, _generation);
+        _expeditionGuid = sessionGuid;
+        _expeditionHost = _master;
+        _expeditionGeneration = _generation;
+        _hasExpedition = true;
+    }
+
+    // 1.19.82: true only when the current host has been accepted as the authority of this machine's own row in this
+    // run and that row carries an authoritative, valid enemy-damage figure measured by that host.
+    //   * accepted   the host copy is the one the receive door wrote (`OnSnapshot` files a host row under `fromHost`
+    //                only after `Handshake.AcceptsFrom` and `Cache.Store` took it; `SetRoster` and
+    //                `ResetForExpedition` clear the cache whenever the authority or the run changes);
+    //   * this run   the copy is filed under the host's own run counter (`OnSnapshot` stores it at the generation the
+    //                host packet carried), so it is read at the counter this machine's handshake has accepted from the
+    //                host (`GenerationOf(_master)`) - the local run counter is this machine's own and never compares
+    //                equal to the host's after a rejoin; the cache is cleared on every reset and host change;
+    //   * authority  `CombatMerge.ApplyRemote`'s own rule for the local row (`own = true`): the host supplies enemy
+    //                damage exactly when its snapshot carries `EnemyDamageObserved` and not `EnemyDamageEstimated`;
+    //   * valid      the figure is finite and positive - an absent or zero figure is not a damage figure.
+    // A row the host merely relayed about somebody else, or this machine's own copy of its row, never answers here.
+    internal bool HasHostDamageForLocal
+    {
+        get
+        {
+            if (_local == 0UL || _localIsMaster || _master == 0UL || _master == PlaceholderAuthority) return false;
+            if (_generation == 0U) return false;
+            uint hostRun = GenerationOf(_master);
+            if (hostRun == 0U) return false;
+            if (!Cache.TryGetFrom(_local, true, hostRun, out SyncSnapshot row)) return false;
+            if (!CombatMerge.HostSuppliesDamage(row.Has(SyncFlags.EnemyDamageObserved))) return false;
+            if (row.Has(SyncFlags.EnemyDamageEstimated)) return false;
+            return float.IsFinite(row.EnemyDamage) && row.EnemyDamage > 0f;
+        }
+    }
 
     // A new expedition: every figure held for another player describes the run that just ended, and the run
     // counter moves so that a packet still in flight from it cannot land in the new one's counters.
@@ -1350,10 +1419,18 @@ internal sealed class SquadExchange
     internal sealed class ProjectionFrame
     {
         private readonly List<CombatPlayer> _owned = new List<CombatPlayer>(8);
+        private readonly List<CombatPlayer> _rows = new List<CombatPlayer>(8);
 
         internal ulong Generation { get; private set; }
 
-        internal void Begin() { Generation++; }
+        // The list handed back by the frame-scoped Project; cleared on Begin so no row from an earlier refresh survives.
+        internal List<CombatPlayer> Rows => _rows;
+
+        internal void Begin()
+        {
+            Generation++;
+            _rows.Clear();
+        }
 
         // The row object for slot `index`, created on first use and reused afterwards.
         internal CombatPlayer Own(int index)
@@ -1393,7 +1470,7 @@ internal sealed class SquadExchange
     internal List<CombatPlayer> Project(IReadOnlyList<CombatPlayer> measured, ulong local, bool localIsAuthority, ProjectionFrame frame)
     {
         ulong self = local != 0UL ? local : _local;
-        var rows = new List<CombatPlayer>();
+        List<CombatPlayer> rows = frame == null ? new List<CombatPlayer>() : frame.Rows;
         for (int index = 0; measured != null && index < measured.Count; index++)
         {
             CombatPlayer capture = measured[index];

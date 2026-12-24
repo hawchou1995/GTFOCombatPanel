@@ -70,6 +70,15 @@ internal static partial class Program
         CombatTracker.ActiveFire = capture;
         bool fireOpen = true, inProjectileDamage = false;
         using var binding = EwcProjectileBridge.Bind(bridgeCompiled ? typeof(ReplayProjectileApi) : null);
+        Plugin.Running = false;
+        try
+        {
+            ReplayProjectileApi.Spawn(projectile);
+            ReplayProjectileApi.Hit(projectile, new ReplayTarget { Enemy = true, Weak = false });
+            Check(!capture.ProjectileObserved && plasma.Counters.ShotsFired == 0 && plasma.Counters.Hits == 0,
+                "a parked EWC callback must not change counters while the panel is disabled");
+        }
+        finally { Plugin.Running = true; }
         ReplayProjectileApi.Spawn(projectile);
         fireOpen = false;
         CombatTracker.ActiveFire = new FireCapture { Player = player, Entry = switched };

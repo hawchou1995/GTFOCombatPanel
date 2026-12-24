@@ -50,11 +50,13 @@ internal static class EwcProjectileBridge
 
     private static void OnPostHit(object projectile, object target)
     {
+        if (!Plugin.Running) return;
         if (_hitFrame == Time.frameCount && _hitDepth > 0) _hitDepth--;
     }
 
     private static void OnSpawn(object projectile)
     {
+        if (!Plugin.Running) return;
         try
         {
             if (OptionalProjectileEvents.Read(projectile, "IsManaged") is not true) return;
@@ -93,6 +95,7 @@ internal static class EwcProjectileBridge
 
     private static void OnHit(object projectile, object target)
     {
+        if (!Plugin.Running) return;
         if (_hitFrame != Time.frameCount) { _hitFrame = Time.frameCount; _hitDepth = 0; }
         _hitDepth++;
         try
@@ -112,6 +115,7 @@ internal static class EwcProjectileBridge
 
     private static void OnDestroy(object projectile)
     {
+        if (!Plugin.Running) return;
         try
         {
             if (OptionalProjectileEvents.Identity(projectile, out IntPtr pointer, out ulong token)) Flights.Destroy(pointer, token);
