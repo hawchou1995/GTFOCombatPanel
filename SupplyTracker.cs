@@ -943,14 +943,14 @@ internal static class SupplyTracker
     private static bool TryReadResourcePack(SNet_Player owner, out ResourcePackReading reading)
     {
         reading = default;
-        if (!PlayerBackpackManager.TryGetBackpack(owner, out PlayerBackpack backpack) || backpack?.AmmoStorage == null) return false;
+        if (!PlayerBackpackManager.TryGetBackpack(owner, out PlayerBackpack backpack) || backpack?.AmmoStorage == null) { Note("pack-read-missing-backpack", "[MEDICAL TRACE] missing backpack/storage; no remote pack counted"); return false; }
         InventorySlotAmmo charges = backpack.AmmoStorage.ResourcePackAmmo;
-        if (charges == null) return false;
-        if (!backpack.TryGetBackpackItem(InventorySlot.ResourcePack, out BackpackItem slot) || slot?.Instance == null) return false;
+        if (charges == null) { Note("pack-read-missing-charges", "[MEDICAL TRACE] missing pack charges; no remote pack counted"); return false; }
+        if (!backpack.TryGetBackpackItem(InventorySlot.ResourcePack, out BackpackItem slot) || slot?.Instance == null) { Note("pack-read-missing-instance", "[MEDICAL TRACE] missing synchronized pack instance; no remote pack counted"); return false; }
         // The kind is the game's own answer. A pack item that is not `ResourcePackFirstPerson` has no kind this
         // machine can name (another mod's item), so it proves nothing instead of being counted.
         ResourcePackFirstPerson pack = slot.Instance.TryCast<ResourcePackFirstPerson>();
-        if (pack == null) return false;
+        if (pack == null) { Note("pack-read-unverified-kind", "[MEDICAL TRACE] synchronized item has no verified native pack kind; no remote pack counted"); return false; }
         reading = new ResourcePackReading
         {
             Known = true,

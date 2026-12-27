@@ -487,9 +487,15 @@ internal static class PluginInfo
     // ends restarting and colliding included) is indistinguishable from a straggler of that run and is heard again
     // only once its own counter passes that mark; the two counters are never compared.
 
-    // 1.19.87: F8 is visibility only. The toggle writes ShowPanel/ShowResultOverlay and saves; HawCore's
+    // 1.19.91: F8 is visibility only. The toggle writes ShowPanel/ShowResultOverlay and saves; HawCore's
     // poller echoes that save back as ConfigReloaded, and ApplyConfig used to invalidate the HUD anchor and
     // settlement board on every echo, so each show waited out a fresh anchor settle round. The layout
     // signature ignores those two switches; real geometry/layout edits still re-anchor as before.
-    internal const string Version = "1.19.87";
+    // 1.19.97: the medical pack count is shown as the confirmed integer count; the two display formatters no
+    // longer prefix a positive or host-observed medical figure with a lower-bound mark. Unknown stays `?`, a
+    // covered zero stays 0, and the dedup/host-authority/overlap rules are unchanged.
+    // 1.19.98: when HawCore exposes its built-in single-death attribution, CombatPanel and KillFeed
+    // share the host's one kill event. Legacy death hooks yield while that sink is live, and a client
+    // with trusted host v8 kill rows never adds the same kill twice.
+    internal const string Version = "1.19.98";
 }

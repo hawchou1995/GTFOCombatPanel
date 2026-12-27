@@ -1072,7 +1072,7 @@ internal static class SupplyGiverScenarios
         Check(!tracker.Contains("ShouldTrack(owner)"),
             "while the bracket's own credit path stays ungated on tracking, so a client's real application still reaches the teammate's row");
         Check(tracker.Contains("ResourcePackFirstPerson pack = slot.Instance.TryCast<ResourcePackFirstPerson>();")
-              && tracker.Contains("if (pack == null) return false;"),
+              && tracker.Contains("if (pack == null) { Note(\"pack-read-unverified-kind\", \"[MEDICAL TRACE] synchronized item has no verified native pack kind; no remote pack counted\"); return false; }"),
             "the pack's kind is read off the game's own pack item, so another mod's item is unreadable instead of being counted");
         Check(tracker.Contains("PackType = (int)pack.m_packType,") && tracker.Contains("Uses = charges.BulletsInPack,"),
             "and the credential is the pair the game already keeps on that player's storage: the item's m_packType and the charges left in it");

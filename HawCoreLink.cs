@@ -84,6 +84,7 @@ public sealed class HawCoreLink
 
     public IHawCoreLink Core { get; }
 
+    internal object Consumer => (Core as ReflectionHawCoreLink)?.Service;
     public bool Attached => State == HawCoreLinkState.Attached && Core != null;
 
     private static HawCoreLink Publish(HawCoreLink link)
@@ -238,6 +239,8 @@ public sealed class HawCoreLink
     // Finds a loaded HawCore plugin among the process assemblies through its public entry properties
     // (HawCorePlugin.Current / .Service). Returns null when HawCore is not loaded.
     public static IHawCoreLink Discover() => Discover(AppDomain.CurrentDomain.GetAssemblies());
+    // 1.19.98: the same reflected Consumer, for the optional host kill bridge.
+    internal static object DiscoverConsumer() => (Discover() as ReflectionHawCoreLink)?.Service;
 
     public static IHawCoreLink Discover(IEnumerable<Assembly> assemblies)
     {
@@ -280,6 +283,7 @@ public sealed class HawCoreLink
 
 internal sealed class ReflectionHawCoreLink : IHawCoreLink
 {
+    internal object Service => service;
     private readonly object service;
 
     internal ReflectionHawCoreLink(object service)

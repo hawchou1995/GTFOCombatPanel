@@ -411,10 +411,11 @@ public static class ImpactBoard
             // it was - `补给效率 / 弹药包 / 工具包 / 血包`, all in the one cell this row has always had.
             case ImpactMetric.SupplyEfficiency:
                 return Single(counters.SupplyUses > 0 || counters.SelfSupplyUses > 0
-                        || counters.SelfToolUses > 0 || counters.SelfMedicalUses > 0
-                    ? CombatStrings.SupplyCell(counters.SupplyUses > 0 ? Percent(counters.SupplyEfficiency, 1) : CombatStrings.Placeholder,
+                        || counters.SelfToolUses > 0 || counters.SelfMedicalUses > 0 || counters.SelfMedicalComplete
+                        || counters.HostMedicalObservedLowerBound > 0
+                    ? CombatStrings.SupplyCellWithHostObservation(counters.SupplyUses > 0 ? Percent(counters.SupplyEfficiency, 1) : CombatStrings.Placeholder,
                         counters.SelfSupplyUses, counters.SelfAmmoUses, counters.SelfToolUses, counters.SelfMedicalUses,
-                        counters.SelfSupplyKindsKnown, counters.SelfMedicalKnown)
+                        counters.SelfSupplyKindsKnown, counters.SelfMedicalComplete, counters.HostMedicalObservedLowerBound)
                     : CombatStrings.Placeholder);
             case ImpactMetric.ToolEfficiency: return Single(ToolEfficiencyText(entry));
             case ImpactMetric.LoneSurvivor: return Single(expeditionSucceeded ? Count(counters.LoneSurvivor) : CombatStrings.Placeholder);

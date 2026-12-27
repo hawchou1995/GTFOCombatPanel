@@ -149,6 +149,16 @@ internal sealed class SquadExchange
 
     private readonly HandshakePolicy Handshake = new HandshakePolicy();
     private readonly SnapshotCache Cache = new SnapshotCache();
+    // The v8 handshake can still accept earlier figure data after a newer hello (and permits recovery).
+    // A display-only witness is more conservative: never revive an older observed host run in this session.
+    private uint _hostMedicalGeneration;
+    private ulong _hostMedicalAuthority;
+    // Same-expedition reentry intentionally permits the old host generation for normal rows.
+    // Its auxiliary medical observation cannot safely recover a prior conflict or prove freshness.
+    private uint _hostMedicalReentryFloor;
+    private bool HostMedicalMayObserve(uint generation)
+        => generation != 0U && (_hostMedicalReentryFloor == 0U
+            || generation != _hostMedicalReentryFloor && SyncProtocol.IsNewerOrSame(generation, _hostMedicalReentryFloor));
     // The gate on this machine's own transmissions: a peer with no evidence here is sent nothing at all.
     private readonly SquadCapability Discovery = new SquadCapability();
     // 1.19.77: the medical packs this machine applied to another seat, and the ones a peer says it applied to this
@@ -311,6 +321,19 @@ internal sealed class SquadExchange
     }
 
     internal bool HasSnapshot(ulong lookup) => Cache.Has(lookup);
+
+    // 1.19.98: whether the current host has delivered a CombatPanel v8 row with an authoritative kill
+    // block for this owner. A row carrying only damage or empty kill fields has said nothing about
+    // kills, so a HawCore remote event must not be suppressed by such a snapshot's mere presence.
+    internal bool HasHostSnapshot(ulong lookup)
+    {
+        if (_localIsMaster || _master == 0UL || _master == PlaceholderAuthority) return false;
+        uint hostRun = GenerationOf(_master);
+        if (hostRun == 0U || !Cache.TryGetFrom(lookup, true, hostRun, out SyncSnapshot row)) return false;
+        return SyncProtocol.CarriesTierKills(row) || SyncProtocol.CarriesMeleeKills(row)
+            || SyncProtocol.CarriesScoutKills(row)
+            || row.Has(SyncFlags.MeleeKillsObserved) || row.Has(SyncFlags.ScoutKillsObserved);
+    }
     internal uint GenerationOf(ulong lookup) => Handshake.GenerationOf(lookup);
     // 1.19.80: the highest counter this machine ever took *figures* from that sender, kept across the resets a lobby, a new
     // expedition and a change of host perform. Read by the suite and by nothing in the display path.
@@ -341,7 +364,18 @@ internal sealed class SquadExchange
             && !_localIsMaster
             && _expeditionGeneration != 0U
             && _expeditionGeneration == unchecked(_generation - 1U))
+        {
+            // Do not restore the previous display observations. Legacy data may rebind to this
+            // local epoch, but the same host generation has no event freshness/coverage proof.
+            // Wait for a genuinely newer host generation or a genuinely new expedition/authority.
+            uint previousHostRun = Handshake.HighestOf(_master);
+            if (previousHostRun != 0U)
+            {
+                _hostMedicalReentryFloor = previousHostRun;
+                Cache.ClearHostMedicalObservations(false);
+            }
             Handshake.RebindEpoch(_master, _expeditionGeneration, _generation);
+        }
         _expeditionGuid = sessionGuid;
         _expeditionHost = _master;
         _expeditionGeneration = _generation;
@@ -386,6 +420,8 @@ internal sealed class SquadExchange
         ScanEstimates.Clear();
         Penetrations.Clear();
         Cache.Clear();
+        _hostMedicalGeneration = 0;
+        _hostMedicalReentryFloor = 0;
         _squadTotal = null; _squadTotalPartial = false;
         Handshake.Reset();
         // A peer that never answered is probed again: the machine on the other end may only now have finished
@@ -412,6 +448,8 @@ internal sealed class SquadExchange
         ScanEstimates.Clear();
         Penetrations.Clear();
         Cache.Clear();
+        _hostMedicalGeneration = 0;
+        _hostMedicalReentryFloor = 0;
         _squadTotal = null; _squadTotalPartial = false;
         Handshake.Reset();
         Known.Clear();
@@ -446,6 +484,16 @@ internal sealed class SquadExchange
         // A client whose roster does not name a master still has one: the vanilla host, which never answers.
         // Nothing is ever cached for it, but authority has to know that somebody else is the host.
         if (!localIsMaster && master == 0) master = PlaceholderAuthority;
+        // A temporarily unreadable/unnamed roster is not a genuine new host. It may clear visible
+        // row data, but must not erase a contradiction and allow the same host/run to reappear as known.
+        bool newMedicalAuthority = master != 0UL && master != PlaceholderAuthority && master != _hostMedicalAuthority;
+        if (newMedicalAuthority)
+        {
+            _hostMedicalAuthority = master;
+            _hostMedicalGeneration = 0;
+            _hostMedicalReentryFloor = 0;
+            Cache.ClearHostMedicalObservations(true);
+        }
         if (master != _master)
         {
             _master = master;
@@ -459,7 +507,7 @@ internal sealed class SquadExchange
             // is not cleared a second time by its own return (`ScanRoundEstimateInbox.Holds`). Only a real change of
             // hands, a lobby that ended or a seat that left empties it.
             if (Peers.Count > 0 && !ScanEstimates.Holds(master)) ScanEstimates.Clear();
-            Cache.Clear();
+            Cache.Clear(!newMedicalAuthority);
             // 1.19.80: a pair describes a row the previous authority's rows replaced, and the handshake is reset just below,
             // so it is dropped with them rather than waiting for a row of the same lookup to come back.
             Penetrations.Clear();
@@ -956,7 +1004,8 @@ internal sealed class SquadExchange
         bool remoteHostRestarted = sender == _master && sender != _local;
         if (remoteHostRestarted)
         {
-            Cache.Clear();
+            // An earlier recovered counter cannot erase the stricter observation high-water scope.
+            Cache.Clear(true);
             _squadTotal = null; _squadTotalPartial = false;
             // 1.19.78: the groupings this host sent described the marks it received in the run whose counter it just began
             // again, so they go with that run. The receive door refuses a grouping naming the host's previous run anyway
@@ -1002,6 +1051,12 @@ internal sealed class SquadExchange
     {
         uint confirmed = GenerationOf(sender);
         if (confirmed == 0U) return;
+        if (!_localIsMaster && sender == _master && confirmed != _hostMedicalGeneration)
+        {
+            bool genuinelyNew = _hostMedicalGeneration == 0U || SyncProtocol.IsNewerOrSame(confirmed, _hostMedicalGeneration);
+            Cache.ClearHostMedicalObservations(genuinelyNew);
+            if (genuinelyNew) _hostMedicalGeneration = confirmed;
+        }
         ScanEstimates.ForgetRunsExcept(sender, confirmed);
         // 1.19.80 (W4): a penetration pair describes the run the peer's own machine stated it in. Once this machine
         // holds that peer at a different run - it advanced, or a genuine rollback was taken at its word - the pair
@@ -1045,7 +1100,7 @@ internal sealed class SquadExchange
         // figure, which is exactly what it is.
         SyncSnapshot received = snapshot;
         if (received.Owner != sender) received.Set2(SyncFlags2.ScanUsesMeasured, false);
-        if (!Cache.Store(received.Owner, generation, received, fromHost, recovered))
+        if (!Cache.Store(received.Owner, generation, received, fromHost, recovered, sender))
             return Refuse("snapshot", "a row from an older run than the one already held for that player", sender, generation);
         // The total and its "covers only what this host could measure" bit always move together, so a share
         // divided by a partial denominator is printed as the estimate it is.
@@ -1081,10 +1136,11 @@ internal sealed class SquadExchange
             return Refuse("supply kinds", "a split from nobody, or an echo of this machine's own packet", sender, generation);
         if (!TryPeer(sender, out SquadPeer peer))
             return Refuse("supply kinds", "the sender is not in this squad's roster", sender, generation);
-        // A block about this machine's own row is refused: this machine counts its own packs, and `ApplySupplyKinds` would never
-        // accept one for it anyway - refusing at the door keeps the diagnostic honest instead of reporting a cache write that does
-        // nothing.
-        if (kinds.Owner == _local)
+        // This does not let the host overwrite an owned consumption pair. A positive, paired claim
+        // from the actual current roster host is a separate lower-bound witness only.
+        bool own = kinds.Owner == _local;
+        bool currentHost = !_localIsMaster && sender == _master && peer.IsMaster;
+        if (own && !currentHost)
             return Refuse("supply kinds", "the split describes this machine's own row, which this machine measures itself", sender, generation);
         bool fromOwner = kinds.Owner == sender;
         // Who may describe whose packs: the owner, or the machine this roster names as the host - the same authority rule a row
@@ -1099,6 +1155,16 @@ internal sealed class SquadExchange
             return Refuse("supply kinds", "the split describes a player outside the current squad roster", sender, generation);
         if (!kinds.IsUsable)
             return Refuse("supply kinds", "the split does not add up to the total it claims", sender, generation);
+        if (own)
+        {
+            // An owned-row witness may neither establish nor move a handshake. The matching host
+            // snapshot already proved the party, sender, run and owner in the ordinary receive path.
+            bool observed = currentHost && generation == _hostMedicalGeneration && generation == GenerationOf(sender)
+                && HostMedicalMayObserve(generation) && Cache.StoreHostMedicalKinds(sender, kinds.Owner, generation, kinds);
+            return observed
+                ? Accept("supply kinds", "a paired current-host medical observation is cached for display only; owned counters are unchanged", sender, generation)
+                : Refuse("supply kinds", "this owned row has no paired positive host medical observation", sender, generation);
+        }
         if (Discovery.NoteInbound(sender))
             Report("[DIAG] squad sync discovery: peer=" + sender + " proved it runs this build by sending this machine a split of a pack use.");
         if (!Handshake.AcceptsFrom(sender, generation, now, _generation, true, out bool recovered))
@@ -1108,6 +1174,8 @@ internal sealed class SquadExchange
         Handshake.Heard(sender, now);
         ConfirmSenderRun(sender);
         if (recovered) ForgetRestartedRun(sender);
+        if (currentHost && generation == _hostMedicalGeneration && HostMedicalMayObserve(generation))
+            Cache.StoreHostMedicalKinds(sender, kinds.Owner, generation, kinds);
         if (!Cache.StoreSupplyKinds(kinds.Owner, generation, kinds, recovered, fromOwner, fromHost))
             return Refuse("supply kinds", "a split from an older run than the one already held for that player", sender, generation);
         return Accept("supply kinds", fromOwner
@@ -1516,6 +1584,11 @@ internal sealed class SquadExchange
             Cache.TryApplySupplyKinds(row.Lookup, row.Impact, row.Lookup == self);
             // 1.19.77: and this machine's own row also carries what a peer proved it applied to this seat.
             if (received > 0 && row.Lookup == self) MedicalReceiptLedger.Project(row.Impact, received);
+            // Never add a host total to locally/peer-observed packs; witnesses can overlap. The formatter
+            // chooses the stronger bound without mutating the measured pair. A migration/reset clears the cache.
+            row.Impact.HostMedicalObservedLowerBound = localIsAuthority || GenerationOf(_master) != _hostMedicalGeneration
+                || !HostMedicalMayObserve(_hostMedicalGeneration)
+                ? 0 : Cache.HostMedicalLowerBound(_master, row.Lookup, _hostMedicalGeneration);
         }
         return rows;
     }

@@ -186,6 +186,7 @@ internal static class ResultsDisplay
 
     internal static void Refresh(eGameStateName state)
     {
+        using var timing = ResultGuiTiming.Measure(ResultGuiPhase.Refresh);
         bool succeeded = state == eGameStateName.ExpeditionSuccess;
         bool results = succeeded || state == eGameStateName.ExpeditionFail;
         // Leaving the results screens puts every vanilla block this mod moved back exactly where it was and forgets
@@ -1609,6 +1610,7 @@ internal static class ResultsDisplay
     // a key, a pointer and a hide/show of the board must not move the control.
     private static void DrawChrome(bool boardUp)
     {
+        using var timing = ResultGuiTiming.Measure(ResultGuiPhase.Chrome);
         _chromeToggleValid = false;
         _chromeDrawnFrame = -1;
         try
@@ -1735,6 +1737,7 @@ internal static class ResultsDisplay
     // Called from `Draw`'s `finally`, so every early return and every exception lands here with the right answer.
     private static void FinishChromeDraw()
     {
+        using var timing = ResultGuiTiming.Measure(ResultGuiPhase.ChromeFinish);
         try
         {
             bool boardDrawn = _boardDrawnFrame == Time.frameCount;
@@ -2383,6 +2386,7 @@ internal static class ResultsDisplay
 
     internal static void Draw()
     {
+        using var timing = ResultGuiTiming.Measure(ResultGuiPhase.Draw);
         // Nothing is booked until this repaint books it: a frame that throws before `DrawChrome` must not paint the
         // previous frame's band or toggle. `FinishChromeDraw` runs in the `finally`, so the page's own surface is
         // answered exactly once per repaint, on every path including the refused ones (review #1).
@@ -2602,7 +2606,7 @@ internal static class ResultsDisplay
                 return;
             }
         }
-
+ 
         // The whole board, header included, inside the band it was measured into - asked of the rectangle that is
         // really on the screen, every repaint, before anything is painted or any vanilla block is touched.
         if (!ResultChromeLayout.PlateInsideBand(_holdBoard, _holdStrip.Top, _holdStrip.Bottom, Screen.height, BoardSlack))
@@ -4275,18 +4279,23 @@ internal static class ResultsDisplay
 
     private static void PrepareResolutionBoard(Component page, bool succeeded)
     {
-        ImpactReport report = BuildReport(succeeded);
+        using var timing = ResultGuiTiming.Measure(ResultGuiPhase.PrepareResolution);
+        ImpactReport report;
+        using (ResultGuiTiming.Measure(ResultGuiPhase.Report)) report = BuildReport(succeeded);
         if (report.Entries.Count == 0) { ResolutionRefused("empty-roster"); return; }
-        ImpactBoardLayout board = ImpactBoard.Build(report, splitKillTiers: true, succeeded);
+        ImpactBoardLayout board;
+        using (ResultGuiTiming.Measure(ResultGuiPhase.Board)) board = ImpactBoard.Build(report, splitKillTiers: true, succeeded);
         ResultsSaver.Save(page, succeeded, board, report, CombatSync.Generation, HostProven());
         int width = Screen.width, height = Screen.height;
         if (!ResultAutoBoardContract.TryResolutionStrip(width, height, out BoardStrip strip))
         { ResolutionRefused("invalid-window"); return; }
-        var content = new TableContent
-        {
-            Columns = board.Columns, Text = board.Text, Colors = Colors(board, report),
-            FieldSeparator = ImpactBoard.ValueSeparator, Dividers = Dividers(board), Kinds = board.Kinds, Figure = board.Figure
-        };
+        TableContent content;
+        using (ResultGuiTiming.Measure(ResultGuiPhase.Content))
+            content = new TableContent
+            {
+                Columns = board.Columns, Text = board.Text, Colors = Colors(board, report),
+                FieldSeparator = ImpactBoard.ValueSeparator, Dividers = Dividers(board), Kinds = board.Kinds, Figure = board.Figure
+            };
         int pixels = ResultAutoBoardContract.TargetGlyphPixels(height);
         PanelGrid grid = ResultAutoBoardContract.ConstrainWidth(BoardGrid(content, pixels, pixels, float.PositiveInfinity),
             width - 2f * ResultsBounds.ScreenMargin);

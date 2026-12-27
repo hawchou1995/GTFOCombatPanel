@@ -165,6 +165,10 @@ public sealed class ImpactCounters
     // 1.19.74: it is now the *answer* the cell prints, not only the credit that was written here - `SetMedicalCoverage`
     // answers it again every frame from the run's coverage (`MedicalCoverage`) plus the sticky credit below.
     public bool SelfMedicalKnown;
+    // Whole-run coverage differs from a witnessed positive credit. Local-only, never sent on the existing wire.
+    public bool SelfMedicalComplete;
+    // Display/archive only: separate positive observation from the current host, not a whole-run count.
+    public long HostMedicalObservedLowerBound;
     // 1.19.74: this machine wrote a medical pack onto this row (that is `CreditSelfSupply(Medical)` and nothing else).
     // It is the half of the answer above that a coverage refresh may never withdraw: a pack that was really proven and
     // written stays known whatever the run's coverage later turns out to be.
@@ -355,7 +359,7 @@ public sealed class ImpactCounters
     // The answer is withdrawable on purpose: a run that later loses that coverage - a seat from another machine joins
     // mid-run, the host migrates, a give no bracket of this machine claimed appears - puts the `?` back on every row
     // this machine did not credit itself, instead of keeping a proof that no longer holds.
-    public void SetMedicalCoverage(bool covered) { SelfMedicalKnown = SelfMedicalCredited || covered; }
+    public void SetMedicalCoverage(bool covered) { SelfMedicalComplete = covered; SelfMedicalKnown = SelfMedicalCredited || covered; }
     // 1.19.35 (review fix): the released one-bit form (`true` = ammo, `false` = "not ammo") is gone. It could only ever
     // credit a tool pack for `false`, while the medical path used `false` as well, so a medical pack was counted as a
     // tool pack. A kind is named at the call site now; nothing here has to guess which pack a bit meant.
@@ -404,6 +408,8 @@ public sealed class ImpactCounters
         SelfSupplyUses = SelfAmmoUses = SelfToolUses = SelfMedicalUses = 0;
         SelfSupplyKindsKnown = false;
         SelfMedicalKnown = false;
+        SelfMedicalComplete = false;
+        HostMedicalObservedLowerBound = 0;
         SelfMedicalCredited = false;
         HealthLost = 0;
         ScoutDamage = 0; ScoutDamageObserved = ScoutDamageEstimated = false;
@@ -430,9 +436,37 @@ public sealed class ImpactCounters
         SelfToolUses = other.SelfToolUses; SelfMedicalUses = other.SelfMedicalUses;
         SelfSupplyKindsKnown = other.SelfSupplyKindsKnown; HealthLost = other.HealthLost;
         SelfMedicalKnown = other.SelfMedicalKnown;
+        SelfMedicalComplete = other.SelfMedicalComplete;
+        HostMedicalObservedLowerBound = other.HostMedicalObservedLowerBound;
         SelfMedicalCredited = other.SelfMedicalCredited;
         ScoutDamage = other.ScoutDamage; ScoutDamageObserved = other.ScoutDamageObserved; ScoutDamageEstimated = other.ScoutDamageEstimated;
     }
+
+    // 1.19.98: overlay only kill fields from a same-source host-verified view onto a detached row.
+    // Damage, supply, accuracy and stagger fields stay untouched; saturated addition keeps board totals finite.
+    internal void MergeKillsFrom(ImpactCounters other)
+    {
+        if (other == null) return;
+        MinorKills = AddKills(MinorKills, other.MinorKills);
+        EliteKills = AddKills(EliteKills, other.EliteKills);
+        BossKills = AddKills(BossKills, other.BossKills);
+        MeleeKills = AddKills(MeleeKills, other.MeleeKills);
+        ScoutKills = AddKills(ScoutKills, other.ScoutKills);
+        MeleeKillsObserved |= other.MeleeKillsObserved;
+        ScoutKillsObserved |= other.ScoutKillsObserved;
+        SleepingMinorKills = AddKills(SleepingMinorKills, other.SleepingMinorKills);
+        SleepingEliteKills = AddKills(SleepingEliteKills, other.SleepingEliteKills);
+        SleepingBossKills = AddKills(SleepingBossKills, other.SleepingBossKills);
+        SleepingMeleeKills = AddKills(SleepingMeleeKills, other.SleepingMeleeKills);
+        SleepingScoutKills = AddKills(SleepingScoutKills, other.SleepingScoutKills);
+        UnknownStateMinorKills = AddKills(UnknownStateMinorKills, other.UnknownStateMinorKills);
+        UnknownStateEliteKills = AddKills(UnknownStateEliteKills, other.UnknownStateEliteKills);
+        UnknownStateBossKills = AddKills(UnknownStateBossKills, other.UnknownStateBossKills);
+        UnknownStateMeleeKills = AddKills(UnknownStateMeleeKills, other.UnknownStateMeleeKills);
+        UnknownStateScoutKills = AddKills(UnknownStateScoutKills, other.UnknownStateScoutKills);
+    }
+    private static long AddKills(long left, long right)
+        => right <= 0 ? left : left >= long.MaxValue - right ? long.MaxValue : left + right;
     private static double Clamp01(double value) { return !double.IsFinite(value) || value < 0 ? 0 : value > 1 ? 1 : value; }
 }
 

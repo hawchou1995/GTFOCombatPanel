@@ -74,7 +74,9 @@ internal sealed class SettlementRows
             a.SelfToolUses = b.SelfToolUses; a.SelfMedicalUses = b.SelfMedicalUses;
             a.SelfSupplyKindsKnown = true;
             // Medical confirmation belongs to the selected count, not the discarded snapshot.
-            a.SelfMedicalKnown = b.SelfMedicalKnown;
+            // A retained count may be larger, but previous coverage cannot override a withdrawal on the live source.
+            a.SelfMedicalComplete = a.SelfMedicalComplete && b.SelfMedicalComplete;
+            a.SelfMedicalKnown = b.SelfMedicalKnown && (a.SelfMedicalComplete || b.SelfMedicalUses > 0);
         }
         else if (a.SelfSupplyKindsKnown && b.SelfSupplyUses > a.SelfSupplyUses)
         {
@@ -83,7 +85,7 @@ internal sealed class SettlementRows
             // 1.19.41: the medical figure is dropped with the split it belonged to, so the flag that said "this
             // machine confirmed it" is dropped too. A confirmed flag beside a zeroed count is the fabricated zero
             // this release removes - the row now prints `?` for it instead.
-            a.SelfMedicalKnown = false;
+            a.SelfMedicalKnown = false; a.SelfMedicalComplete = false;
         }
         else if (!a.SelfSupplyKindsKnown)
         {
@@ -93,6 +95,12 @@ internal sealed class SettlementRows
             // only describe the packs it counted; an equal total leaves the pair this run already settled alone, which is the
             // rule the glue triple uses below. An ammo part larger than its own total is impossible, so it is cut to the
             // total: the total is the figure the row prints and the one the split has to describe.
+            // A freshly covered all-zero row has no observed split, but coverage establishes a medical zero.
+            // Preserve only an unchanged, all-zero tuple from both snapshots; normalization or a larger retained
+            // unsplit pair cannot borrow that coverage. The incoming coverage remains the authority on withdrawal.
+            bool keepCoveredZero = a.SelfMedicalComplete
+                && a.SelfSupplyUses == 0 && a.SelfAmmoUses == 0 && a.SelfToolUses == 0 && a.SelfMedicalUses == 0
+                && b.SelfSupplyUses == 0 && b.SelfAmmoUses == 0 && b.SelfToolUses == 0 && b.SelfMedicalUses == 0;
             if (b.SelfSupplyUses > a.SelfSupplyUses)
             {
                 a.SelfSupplyUses = b.SelfSupplyUses;
@@ -100,8 +108,8 @@ internal sealed class SettlementRows
             }
             if (a.SelfAmmoUses > a.SelfSupplyUses) a.SelfAmmoUses = a.SelfSupplyUses;
             a.SelfToolUses = 0; a.SelfMedicalUses = 0;
-            // 1.19.41: an unsplit pair carries no medical figure either, so it cannot leave one marked as confirmed.
-            a.SelfMedicalKnown = false;
+            // An unsplit nonzero pair has no verified medical figure; the covered all-zero exception is independent.
+            a.SelfMedicalKnown = keepCoveredZero; a.SelfMedicalComplete = keepCoveredZero;
         }
         a.Downs = Math.Max(a.Downs, b.Downs); a.FriendlyFireDeaths = Math.Max(a.FriendlyFireDeaths, b.FriendlyFireDeaths);
         a.LoneSurvivor = Math.Max(a.LoneSurvivor, b.LoneSurvivor); a.HealthLost = Math.Max(a.HealthLost, b.HealthLost);

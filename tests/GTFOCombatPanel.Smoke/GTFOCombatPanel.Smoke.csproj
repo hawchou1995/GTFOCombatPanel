@@ -9,6 +9,7 @@
   <ItemGroup>
     <Compile Include="..\..\CombatStats.cs" Link="CombatStats.cs" />
     <Compile Include="..\..\LayoutPolicy.cs" Link="LayoutPolicy.cs" />
+    <Compile Include="..\..\SettlementWidthPass.cs" Link="SettlementWidthPass.cs" />
     <Compile Include="..\..\EwcReconcile.cs" Link="EwcReconcile.cs" />
     <Compile Include="..\..\ProjectileAccuracyLedger.cs" Link="ProjectileAccuracyLedger.cs" />
     <Compile Include="..\..\OptionalProjectileEvents.cs" Link="OptionalProjectileEvents.cs" />
@@ -74,5 +75,6 @@
     <Compile Include="..\..\ResultFrameSample.cs" Link="ResultFrameSample.cs" />
     <Compile Include="..\..\SquadSpawns.cs" Link="SquadSpawns.cs" />
     <Compile Include="..\..\HawCoreLink.cs" Link="HawCoreLink.cs" />
+    <Compile Include="..\..\HostKillSync.cs" Link="HostKillSync.cs" />
   </ItemGroup>
 </Project>

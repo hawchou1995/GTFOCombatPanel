@@ -217,9 +217,10 @@ internal static class HudTable
             try
             {
                 style.fontStyle = FontStyle.Normal;
-                float normal = style.CalcSize(new GUIContent(text)).x;
+                var content = new GUIContent(text);
+                float normal = style.CalcSize(content).x;
                 style.fontStyle = FontStyle.Bold;
-                float width = includeBold ? Mathf.Max(normal, style.CalcSize(new GUIContent(text)).x) : normal;
+                float width = includeBold ? Mathf.Max(normal, style.CalcSize(content).x) : normal;
                 return float.IsFinite(width) && width > 0 ? width : 0;
             }
             finally { style.fontStyle = previous; }
@@ -240,6 +241,7 @@ internal static class HudTable
     internal static PanelGrid BuildGrid(TableContent content, int fontSize, PanelDensity density, float maxWidth, float maxHeight,
         int minimumPixels = 6)
     {
+        using var timing = ResultGuiTiming.Measure(ResultGuiPhase.Grid);
         if (content == null || content.ColumnCount == 0 || content.Rows == 0) return null;
         float separatorWidth = PanelGeometry.FieldGap(fontSize, density);
         var metrics = new PanelColumnMetrics[content.ColumnCount];
@@ -250,13 +252,17 @@ internal static class HudTable
             // widest of them, which is what lines `#1`..`#N` up down the board. Nothing here looks at the
             // page the board is drawn on, so a wider page leaves the board at the width its figures measured.
             var measured = new float[content.ColumnCount];
+            // Unity IMGUI is synchronous here: all joined cells use this font size and the same cached Style.
+            // Only successful identical text measurements are reused, and only until this BuildGrid returns.
+            var widthPass = new SettlementWidthPass(fontSize, Measure);
+            using var cellsTiming = ResultGuiTiming.Measure(ResultGuiPhase.GridCells);
             for (int column = 0; column < content.ColumnCount; column++)
             {
                 float width = 0f;
                 for (int row = 0; row < content.Rows; row++)
                 {
                     string joined = string.Join(content.FieldSeparator, content.Cell(row, column));
-                    width = Mathf.Max(width, Mathf.Max(PanelGeometry.EstimateTextWidth(joined, fontSize), Measure(joined, fontSize, true)));
+                    width = Mathf.Max(width, widthPass.Width(joined));
                 }
                 measured[column] = width;
             }
@@ -366,6 +372,7 @@ internal static class HudTable
     internal static void Draw(PanelGrid grid, float originX, float originY, TableContent content, float opacity,
         int firstRow, int visibleRows, float plateHeight)
     {
+        using var timing = ResultGuiTiming.Measure(ResultGuiPhase.Table);
         if (grid == null || grid.Columns == 0 || content == null) return;
         int rows = Math.Min(grid.Rows, content.Rows);
         // A table that fits, or a caller that asked for no window, is the historical draw; only a board that

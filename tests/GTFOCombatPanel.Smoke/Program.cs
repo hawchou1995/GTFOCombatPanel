@@ -24,6 +24,73 @@ internal static partial class Program
             Console.WriteLine("DEFAULT-SCORING-WRITTEN " + Path.Combine(args[1], ScoringFiles.FileName));
             return;
         }
+        var medicalCoverage=new ImpactCounters();medicalCoverage.SetMedicalCoverage(true);Check(medicalCoverage.SelfMedicalComplete,"medical completeness is explicit");
+        medicalCoverage.SetMedicalCoverage(false);medicalCoverage.CreditSelfSupply(SupplyPackKind.Medical);Check(medicalCoverage.SelfMedicalKnown&&!medicalCoverage.SelfMedicalComplete,"a witnessed pack does not establish whole-run coverage");
+        var medicalCopy=new ImpactCounters();medicalCopy.CopyFrom(medicalCoverage);Check(!medicalCopy.SelfMedicalComplete&&medicalCopy.SelfMedicalUses==1,"clone keeps credit and completeness distinct");
+        Check(CombatStrings.SupplyCellWithCoverage("100%",13,11,0,2,true,false).EndsWith("/ 11 / 0 / 2",StringComparison.Ordinal),"observed medical count shown as confirmed integer");
+        Check(CombatStrings.SupplyCellWithCoverage("100%",13,13,0,0,true,false).EndsWith("/ 13 / 0 / ?",StringComparison.Ordinal),"missing remote credit cannot mean zero");
+        Check(CombatStrings.SupplyCellWithCoverage("100%",13,11,0,2,true,true).EndsWith("/ 11 / 0 / 2",StringComparison.Ordinal),"proven coverage prints exact positive count");
+        Check(CombatStrings.SupplyCellWithCoverage("100%",13,13,0,0,true,true).EndsWith("/ 13 / 0 / 0",StringComparison.Ordinal),"covered zero stays zero");
+        Check(CombatStrings.SupplyCellWithCoverage("100%",12,11,0,2,true,false).EndsWith("/ ? / ?",StringComparison.Ordinal),"contradictory split never shows lower bound");
+        Check(CombatStrings.SupplyCellWithCoverage("100%",3,3,0,1,true,true).EndsWith("/ ?",StringComparison.Ordinal),
+            "a contradictory positive split must never fabricate a covered medical zero");
+        Check(CombatStrings.SupplyCellWithCoverage("100%",3,3,1,0,true,true).EndsWith("/ ?",StringComparison.Ordinal),
+            "a contradictory tool split must never fabricate a covered medical zero");
+        Check(CombatStrings.SupplyCellWithCoverage("100%",3,3,0,0,false,true).EndsWith("/ 0",StringComparison.Ordinal),
+            "a noncontradictory unsplit pair with independent coverage retains exact medical zero");
+        Check(CombatStrings.SupplyCellWithCoverage("100%",3,3,0,1,false,true).EndsWith("/ ? / ?",StringComparison.Ordinal),
+            "stale contradictory unsplit fields cannot borrow a coverage proof");
+        Check(CombatStrings.SupplyCellWithCoverage("100%",3,1,0,0,true,true).EndsWith("/ ? / ?",StringComparison.Ordinal),
+            "underfilled claimed split is contradictory, even with coverage");
+        Check(CombatStrings.SupplyCellWithCoverage("100%",long.MaxValue,long.MaxValue,1,1,true,true).EndsWith("/ ? / ?",StringComparison.Ordinal),
+            "contradiction check avoids overflow with maximum signed counts");
+        // Settlement snapshots must not turn a covered zero into an unmeasured zero on later refreshes.
+        var coveredZero = new CombatPlayer(101);
+        coveredZero.Impact.SetMedicalCoverage(true);
+        var zeroRows = new SettlementRows();
+        var zero1 = zeroRows.Update(new[] { coveredZero }, 1)[0].Impact;
+        var zero2 = zeroRows.Update(new[] { coveredZero }, 1)[0].Impact;
+        Check(zero1.SelfMedicalComplete && zero2.SelfMedicalComplete && zero2.SelfMedicalKnown
+            && !zero2.SelfSupplyKindsKnown && zero2.SelfSupplyUses == 0 && zero2.SelfMedicalUses == 0,
+            "covered zero remains covered across repeated settlement updates without claiming an ammo/tool split");
+        Check(CombatStrings.SupplyCellWithCoverage("-", zero2.SelfSupplyUses, zero2.SelfAmmoUses,
+            zero2.SelfToolUses, zero2.SelfMedicalUses, zero2.SelfSupplyKindsKnown, zero2.SelfMedicalComplete)
+            .EndsWith("/ ? / ? / 0", StringComparison.Ordinal), "repeated covered zero stays visible");
+        coveredZero.Impact.SetMedicalCoverage(false);
+        var withdrawnZero = zeroRows.Update(new[] { coveredZero }, 1)[0].Impact;
+        Check(!withdrawnZero.SelfMedicalComplete && !withdrawnZero.SelfMedicalKnown,
+            "coverage withdrawal must not be resurrected by the previous zero snapshot");
+        var oldUnsplit = new CombatPlayer(102);
+        oldUnsplit.Impact.SelfSupplyUses = 3;
+        oldUnsplit.Impact.SelfAmmoUses = 2;
+        var largerRows = new SettlementRows();
+        largerRows.Update(new[] { oldUnsplit }, 2);
+        var newerZero = new CombatPlayer(102);
+        newerZero.Impact.SetMedicalCoverage(true);
+        var larger = largerRows.Update(new[] { newerZero }, 2)[0].Impact;
+        Check(larger.SelfSupplyUses == 3 && larger.SelfAmmoUses == 2 && !larger.SelfMedicalComplete && !larger.SelfMedicalKnown,
+            "larger retained unsplit pair cannot inherit coverage from a different zero tuple");
+        var corruptedZero = new CombatPlayer(103);
+        corruptedZero.Impact.SelfAmmoUses = 1;
+        corruptedZero.Impact.SetMedicalCoverage(true);
+        var corruptRows = new SettlementRows();
+        corruptRows.Update(new[] { corruptedZero }, 3);
+        var normalized = corruptRows.Update(new[] { corruptedZero }, 3)[0].Impact;
+        Check(normalized.SelfAmmoUses == 0 && !normalized.SelfMedicalComplete && !normalized.SelfMedicalKnown,
+            "contradictory zero tuple cannot inherit coverage after normalization");
+        var splitRows = new SettlementRows();
+        var previousCoveredSplit = new CombatPlayer(104);
+        previousCoveredSplit.Impact.CreditSelfSupply(SupplyPackKind.Ammo);
+        previousCoveredSplit.Impact.SetMedicalCoverage(true);
+        splitRows.Update(new[] { previousCoveredSplit }, 4);
+        var nowUncovered = new CombatPlayer(104);
+        nowUncovered.Impact.SetMedicalCoverage(false);
+        var retainedSplit = splitRows.Update(new[] { nowUncovered }, 4)[0].Impact;
+        Check(retainedSplit.SelfSupplyKindsKnown && retainedSplit.SelfAmmoUses == 1
+            && !retainedSplit.SelfMedicalComplete && !retainedSplit.SelfMedicalKnown,
+            "withdrawal also applies when a larger covered split is retained from the prior snapshot");
+        Release11994Scenarios.RunInto(Check);
+        Release11997Scenarios.RunInto(Check);
         SettlementHandoffScenarios();
         RunScoutSleepScenarios();
         RunEwcDamageScenarios();
@@ -2388,7 +2455,9 @@ internal static partial class Program
         //      bit, which a same-slot/same-id weapon can move underneath a reused row ----------------------------
         Console.WriteLine("---- 1.19.79 (b): a reused display row never prints another player's history ----");
         RunProjectFrameScenarios();
+        RunSettlementWidthPassScenarios();
         RunHawCoreTask2Scenarios();
+        RunRelease11998Scenarios();
         Console.WriteLine($"PASS: {_assertions} combat-panel assertions");
     }
     // The same slot arithmetic HudTable.BuildGrid performs at runtime, with every geometry constant

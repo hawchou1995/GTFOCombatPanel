@@ -271,6 +271,7 @@ public sealed class MedicalReceiptLedger
     {
         if (own == null || count <= 0) return 0;
         long room = Math.Min(count, MedicalReceipt.MaxCount);
+        own.SelfMedicalComplete = false; // a peer receipt is evidence of a witnessed use, not full coverage
         for (long index = 0; index < room; index++) own.CreditSelfSupply(SupplyPackKind.Medical);
         return (int)room;
     }

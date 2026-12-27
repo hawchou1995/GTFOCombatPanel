@@ -256,8 +256,9 @@ public static class CombatMerge
             {
                 impact.SelfToolUses = 0; impact.SelfMedicalUses = 0; impact.SelfSupplyKindsKnown = false;
                 // 1.19.41: the medical figure goes with the split it belonged to, so the "confirmed" bit goes too.
-                impact.SelfMedicalKnown = false;
+                impact.SelfMedicalKnown = false; impact.SelfMedicalComplete = false;
             }
+            impact.SelfMedicalComplete = false; // remote count does not establish whole-run coverage
             impact.SelfSupplyUses = snap.SelfSupplyUses;
             impact.SelfAmmoUses = snap.SelfAmmoUses;
         }
@@ -382,9 +383,25 @@ public sealed class SnapshotCache
         // provenance, so one "last sender" bit cannot safely describe all of its fields.
         public SyncSnapshot HostSnapshot, PeerSnapshot, Snapshot;
         public uint HostGeneration, PeerGeneration;
+        public ulong HostSnapshotSender;
         public bool HasHost, HasPeer;
     }
     private readonly Dictionary<ulong, Row> _rows = new Dictionary<ulong, Row>();
+    // Separate display witness: a current host's own paired positive medical claim, not the owner's
+    // consumption pair. Keep it independent from _kinds, whose owner's block may replace a relay.
+    private struct HostMedicalRow
+    {
+        public SyncProtocol.SupplyKinds Kinds;
+        public uint Generation;
+        public ulong Sender;
+    }
+    private readonly Dictionary<ulong, HostMedicalRow> _hostMedical = new Dictionary<ulong, HostMedicalRow>();
+    // The old v8 pair has no sequence number. Once two balanced splits disagree for the same pair,
+    // no later pair change proves which split was current. Latch the owner's ambiguity for this host/run.
+    // Keep tombstones separate from the ephemeral rows, including through departure/cache recovery.
+    internal const int HostMedicalConflictLimit = 16;
+    private readonly HashSet<(ulong Sender, ulong Owner, uint Generation)> _hostMedicalConflicts = new();
+    private bool _hostMedicalConflictSaturated;
     // The squad total one host has described, kept as one figure with the run counter it came from.
     // Reading it out of whichever cached row happened to be visited last made the same player's share
     // depend on dictionary order, because every row carries that owner's copy of a different snapshot.
@@ -400,6 +417,9 @@ public sealed class SnapshotCache
     // originals. Re-merging a previously merged row with a new packet loses which source won each field;
     // an equal-precision client update could then masquerade as the host and erase host damage.
     public bool Store(ulong owner, uint generation, in SyncSnapshot snapshot, bool fromHost, bool recovered)
+        => Store(owner, generation, snapshot, fromHost, recovered, 0UL);
+
+    internal bool Store(ulong owner, uint generation, in SyncSnapshot snapshot, bool fromHost, bool recovered, ulong sender)
     {
         if (owner == 0UL) return false;
         SyncSnapshot incoming = snapshot;
@@ -413,8 +433,14 @@ public sealed class SnapshotCache
             if (had && recovered) existing = default;
             if (fromHost)
             {
+                // An observation is attached only to the exact host pair and run. Do not revive it if a
+                // later snapshot moves away from that pair and then happens to repeat it.
+                if (_hostMedical.TryGetValue(owner, out HostMedicalRow observed)
+                    && (recovered || observed.Sender != sender || observed.Generation != generation || !MedicalPairMatches(incoming, observed.Kinds)))
+                    _hostMedical.Remove(owner);
                 existing.HostSnapshot = incoming;
                 existing.HostGeneration = generation;
+                existing.HostSnapshotSender = sender;
                 existing.HasHost = true;
             }
             else
@@ -434,6 +460,7 @@ public sealed class SnapshotCache
         {
             row.HostSnapshot = incoming;
             row.HostGeneration = generation;
+            row.HostSnapshotSender = sender;
             row.HasHost = true;
         }
         else
@@ -553,6 +580,59 @@ public sealed class SnapshotCache
         return true;
     }
 
+    private static bool MedicalPairMatches(in SyncSnapshot row, in SyncProtocol.SupplyKinds kinds)
+        => row.Owner == kinds.Owner && row.SelfSupplyUses == kinds.Total && row.SelfAmmoUses == kinds.Ammo;
+
+    // Called only after SquadExchange has verified the actual current roster host and its run fence.
+    // No pending guesses: an out-of-order block can be repeated on the next normal snapshot cadence.
+    internal bool StoreHostMedicalKinds(ulong sender, ulong owner, uint generation, in SyncProtocol.SupplyKinds kinds)
+    {
+        if (sender == 0UL || owner == 0UL || generation == 0U || kinds.Owner != owner || !kinds.IsUsable
+            || kinds.Medical > MedicalReceipt.MaxCount || !_rows.TryGetValue(owner, out Row row)
+            || !row.HasHost || row.HostSnapshotSender != sender || row.HostGeneration != generation
+            || !MedicalPairMatches(row.HostSnapshot, kinds)) return false;
+        var conflictKey = (sender, owner, generation);
+        if (_hostMedicalConflictSaturated || _hostMedicalConflicts.Contains(conflictKey)) return false;
+        if (_hostMedical.TryGetValue(owner, out HostMedicalRow prior) && prior.Generation == generation && prior.Sender == sender
+            && prior.Kinds.Total == kinds.Total && prior.Kinds.Ammo == kinds.Ammo
+            && prior.Kinds.Medical != kinds.Medical)
+        {
+            _hostMedical.Remove(owner);
+            if (_hostMedicalConflicts.Count < HostMedicalConflictLimit) _hostMedicalConflicts.Add(conflictKey);
+            else
+            {
+                // Unbounded seat churn cannot grow tombstones or evict an unresolved contradiction.
+                // Saturation fails closed for ALL host observations until the next genuine scope.
+                _hostMedicalConflictSaturated = true;
+                _hostMedical.Clear();
+            }
+            return false;
+        }
+        _hostMedical[owner] = new HostMedicalRow { Kinds = kinds, Generation = generation, Sender = sender };
+        return kinds.Medical > 0;
+    }
+
+    public void ClearHostMedicalObservations() => ClearHostMedicalObservations(true);
+
+    internal void ClearHostMedicalObservations(bool resetConflicts)
+    {
+        _hostMedical.Clear();
+        if (!resetConflicts) return;
+        _hostMedicalConflicts.Clear();
+        _hostMedicalConflictSaturated = false;
+    }
+
+    internal long HostMedicalLowerBound(ulong sender, ulong owner, uint generation)
+    {
+        if (sender == 0UL || generation == 0U || _hostMedicalConflictSaturated
+            || _hostMedicalConflicts.Contains((sender, owner, generation))
+            || !_hostMedical.TryGetValue(owner, out HostMedicalRow observed)
+            || observed.Sender != sender || observed.Generation != generation
+            || !_rows.TryGetValue(owner, out Row row) || !row.HasHost || row.HostSnapshotSender != sender
+            || row.HostGeneration != generation || !MedicalPairMatches(row.HostSnapshot, observed.Kinds)) return 0;
+        return observed.Kinds.Medical;
+    }
+
     public bool TryGetSupplyKinds(ulong owner, out SyncProtocol.SupplyKinds kinds)
     {
         if (owner != 0UL && _kinds.TryGetValue(owner, out SupplyKindsRow row)) { kinds = row.Block; return true; }
@@ -596,7 +676,13 @@ public sealed class SnapshotCache
         if (owner == 0UL) return;
         _rows.Remove(owner);
         _kinds.Remove(owner);
+        _hostMedical.Remove(owner);
     }
-    public void Clear() { _rows.Clear(); _kinds.Clear(); _hasSquadTotal = false; _squadTotal = 0; _squadPartial = false; _squadGeneration = 0; }
+    public void Clear() => Clear(false);
+    internal void Clear(bool preserveMedicalConflicts)
+    {
+        _rows.Clear(); _kinds.Clear(); ClearHostMedicalObservations(!preserveMedicalConflicts);
+        _hasSquadTotal = false; _squadTotal = 0; _squadPartial = false; _squadGeneration = 0;
+    }
     public IEnumerable<ulong> Owners { get { foreach (ulong owner in _rows.Keys) yield return owner; } }
 }

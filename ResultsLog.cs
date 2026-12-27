@@ -105,6 +105,8 @@ public static class ResultsLog
         // `selfMedicalKnown: false` - an absence a reader can see - instead of a zero it has to guess at. The key is
         // additive: every existing key and its type are unchanged, and the v8 protocol is not touched.
         text.Append("        \"selfMedicalKnown\": ").Append(counters.SelfMedicalKnown ? "true" : "false").Append(",\n");
+        text.Append("        \"selfMedicalComplete\": ").Append(counters.SelfMedicalComplete ? "true" : "false").Append(",\n");
+        text.Append("        \"hostMedicalObservedLowerBound\": ").Append(Count(counters.HostMedicalObservedLowerBound)).Append(",\n");
         text.Append("        \"healthLost\": ").Append(Decimal(counters.HealthLost)).Append("\n");
         text.Append("      },\n");
     }

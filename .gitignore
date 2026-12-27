@@ -1,5 +1,12 @@
+# Reproducible build outputs
 bin/
 obj/
-artifacts/
+
+# Session and local visual scratch
+.tmp-vision/
+Temp/
+
+# IDE state
+.vs/
 *.user
-*.log
+*.suo

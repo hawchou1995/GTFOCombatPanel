@@ -883,7 +883,7 @@ internal static class Release11934Scenarios
             "the two native paths name their kind: the ammo/tool scope here, and one medical pack per proven receiver through the application bracket");
         check(use.Contains("receiver.CreditSelfSupply(kind);"),
             "one place credits a consumed pack, so a use can never be counted as two kinds");
-        check(board.Contains("counters.SelfSupplyKindsKnown, counters.SelfMedicalKnown)")
+        check(board.Contains("counters.SelfSupplyKindsKnown, counters.SelfMedicalComplete, counters.HostMedicalObservedLowerBound)")
               && board.Contains("counters.SelfToolUses") && board.Contains("counters.SelfMedicalUses"),
             "the row prints the split, whether it was split, and whether this machine could confirm the medical part at all");
         check(protocol.Contains("public const ushort KindSupplyKinds = 3;")

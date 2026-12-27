@@ -57,6 +57,7 @@ internal static class ResultsSaver
     // identity stable across launches too.
     internal static void Save(Component page, bool succeeded, ImpactBoardLayout board, ImpactReport report, uint run, bool isMaster)
     {
+        using var timing = ResultGuiTiming.Measure(ResultGuiPhase.Save);
         try
         {
             if (page == null) return;

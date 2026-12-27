@@ -265,6 +265,7 @@ public sealed class Plugin : BasePlugin
         PanelComponent = AddComponent<PanelBehaviour>();
         CombatSync.Register();
         HawCore ??= HawCoreLink.Attach(HawCoreLink.Discover, PluginInfo.Version, (int)SyncProtocol.Version, message => Logger.LogInfo(message));
+        CombatTracker.HostKills.Attach(HawCore?.Consumer);
         foreach (MethodBase method in harmony.GetPatchedMethods())
         {
             var info = Harmony.GetPatchInfo(method);

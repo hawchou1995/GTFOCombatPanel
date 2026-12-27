@@ -135,11 +135,45 @@ internal static partial class Program
         var hawVersion = haw.RootElement.GetProperty("version_number").GetString();
         Check(hawName == "HawCore" && !string.IsNullOrEmpty(hawVersion), "HawCore manifest name/version");
         var hawDeps = haw.RootElement.GetProperty("dependencies").EnumerateArray().Select(e => e.GetString()).ToList();
-        Check(hawDeps.Count == 1 && hawDeps[0] == "BepInEx-BepInExPack_GTFO-3.2.4", "HawCore depends only on the BepInEx pack");
+        Check(hawDeps.Count == 2 && hawDeps.Contains("BepInEx-BepInExPack_GTFO-3.2.4") && hawDeps.Contains("GTFOModding-GTFO_API-0.6.1"), "current HawCore depends only on BepInEx and GTFO API, not ForgeCore");
         using var panel = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "GTFOCombatPanel", "Thunderstore", "manifest.json")));
         var panelDeps = panel.RootElement.GetProperty("dependencies").EnumerateArray().Select(e => e.GetString()).ToList();
         Check(panelDeps.Contains("BepInEx-BepInExPack_GTFO-3.2.4"), "CombatPanel keeps the BepInEx dependency");
-        Check(panelDeps.Contains("HawChow-HawCore-" + hawVersion), "CombatPanel declares the HawCore dependency");
+        // CombatPanel 声明的 HawCore 依赖是最低要求，不得被误当成必须与当前版相等：
+        // 严格验证发布下限（1.1.8）与当前可满足（当前 HawCore 满足该下限）。
+        const string lowerBound = "1.1.8";
+        var dep = panelDeps.FirstOrDefault(d => d.StartsWith("HawChow-HawCore-", StringComparison.Ordinal));
+        Check(dep != null, "CombatPanel declares a HawCore dependency");
+        var depVersion = dep.Substring("HawChow-HawCore-".Length);
+        Check(SemanticGte(depVersion, lowerBound),
+            "CombatPanel HawCore dependency " + depVersion + " must be at least the release lower bound " + lowerBound);
+        Check(SemanticGte(hawVersion, depVersion),
+            "current HawCore " + hawVersion + " must satisfy the declared dependency " + depVersion);
+        // 对照：错误团队、过低、过高均必须判失败。
+        Check(!IsHawCoreDepSatisfied("WrongTeam-HawCore-1.1.8", hawVersion, lowerBound), "a dependency from the wrong team must be rejected");
+        Check(!IsHawCoreDepSatisfied("HawChow-HawCore-1.1.7", hawVersion, lowerBound), "a dependency below the release lower bound must be rejected");
+        Check(!IsHawCoreDepSatisfied("HawChow-HawCore-2.0.0", hawVersion, lowerBound), "a dependency above the current version must be rejected");
+    }
+
+    private static bool IsHawCoreDepSatisfied(string dep, string currentVersion, string lowerBound)
+    {
+        if (!dep.StartsWith("HawChow-HawCore-", StringComparison.Ordinal)) return false;
+        var depVersion = dep.Substring("HawChow-HawCore-".Length);
+        return SemanticGte(depVersion, lowerBound) && SemanticGte(currentVersion, depVersion);
+    }
+
+    private static bool SemanticGte(string a, string b)
+    {
+        var pa = a.Split('.');
+        var pb = b.Split('.');
+        var len = Math.Min(pa.Length, pb.Length);
+        for (var i = 0; i < len; i++)
+        {
+            var na = int.Parse(pa[i]);
+            var nb = int.Parse(pb[i]);
+            if (na != nb) return na > nb;
+        }
+        return pa.Length >= pb.Length;
     }
 
     private static string FindHawGamesRoot()

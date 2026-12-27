@@ -42,6 +42,7 @@ public sealed class PanelBehaviour : MonoBehaviour
     private const float SampleInterval = 0.25f;
 
     private static bool _pendingInvalidate = true;
+    private static readonly Action<string> ResultTimingLog = message => Plugin.Logger?.LogInfo(message);
     private bool _visible = true;
     // The F8 toggle, shared with the settlement board so the same key hides and shows this mod's overlay
     // in a level and on a result page alike.
@@ -150,6 +151,7 @@ public sealed class PanelBehaviour : MonoBehaviour
     // Whether the last frame this component saw was inside a level, so that entering one grants the anchor a
     // fresh measurement round without disturbing an anchor that has already locked.
     private bool _inLevel;
+    private bool _resultTimingScreen;
 
     public PanelBehaviour(IntPtr pointer) : base(pointer) { }
 
@@ -246,6 +248,7 @@ public sealed class PanelBehaviour : MonoBehaviour
         try
         {
             var state = GameStateManager.CurrentStateName;
+            _resultTimingScreen = state == eGameStateName.ExpeditionSuccess || state == eGameStateName.ExpeditionFail;
             bool inLevel = state == eGameStateName.InLevel;
             if (inLevel != _inLevel)
             {
@@ -367,6 +370,7 @@ public sealed class PanelBehaviour : MonoBehaviour
         if (Event.current == null || Event.current.type != EventType.Repaint) return;
         try
         {
+            ResultGuiTiming.Begin(_resultTimingScreen, _resultTimingScreen ? Time.frameCount : 0);
             if (_reanchorRequested || _anchorScreenWidth != Screen.width || _anchorScreenHeight != Screen.height)
             {
                 _reanchorRequested = false;
@@ -391,12 +395,24 @@ public sealed class PanelBehaviour : MonoBehaviour
             ResultsDisplay.Draw();
         }
         catch (Exception error) { LogOnce(error); }
+        finally
+        {
+            try { ResultGuiTiming.FinishSafely(ResultTimingLog); }
+            catch { /* Diagnostics only; never turn a successful repaint into an exception. */ }
+        }
     }
     [HideFromIl2Cpp]
     private void Refresh()
     {
         _grid = null; _content = null;
         var state = GameStateManager.CurrentStateName;
+        // If another component changed state after Update, include the first result refresh without another native state read.
+        bool result = state == eGameStateName.ExpeditionSuccess || state == eGameStateName.ExpeditionFail;
+        if (result != _resultTimingScreen)
+        {
+            _resultTimingScreen = result;
+            ResultGuiTiming.Begin(result, result ? Time.frameCount : 0);
+        }
         ResultsDisplay.Refresh(state);
         if (state != eGameStateName.InLevel || !_visible || !Plugin.ShowPanel.Value) return;
         var layer = GuiManager.Current?.m_playerLayer;

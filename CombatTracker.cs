@@ -129,6 +129,7 @@ internal static class CombatTracker
         Store.Reset(); ToolStatsTracker.Reset(); Colors.Clear(); PendingRemoteShots.Clear(); ActiveFire = null;
         ResultRows.Clear(); EnemyCredits.Clear(); Budget.Clear();
         LastAttacker.Clear(); LastDamageKind.Clear(); Deaths.Clear(); PendingEnemySpawns.Clear(); Alive.Clear(); ScanLedger.Clear(); ScanSquad.Clear();
+        HostKills.ResetRun();
         // 1.19.62: the round's created-enemy figure begins on this very edge, and this call is the ONLY thing that empties
         // it - `Generating -> InLevel` is the same round and does not, and a settlement screen only reads it. `state` is
         // which edge raised the reset: `Generating` means this machine was waiting for the level, so every enemy that
@@ -429,6 +430,7 @@ internal static class CombatTracker
         WeaponCombatStats weapon = slot == InventorySlot.GearStandard || slot == InventorySlot.GearSpecial || slot == InventorySlot.GearClass || slot == InventorySlot.GearMelee
             ? ResolveWeapon(player, source.Owner, slot) : null;
         RememberAttacker(target, source.Owner.Lookup, kind);
+        HostKills.Hint(target.Pointer, source.Owner.Lookup, HostKillBridge.HostCause(kind), HostKillBridge.SleepUnknown);
         return new DamageSample(target.Health, player, weapon, false, kind,
             deathScope: Deaths.Begin(target.Pointer, source.Owner.Lookup, kind, ReadSleeping(target), target.Health));
     }
@@ -485,8 +487,10 @@ internal static class CombatTracker
         if (!ShouldTrack(owner)) return default;
         var player = ObservePlayer(owner);
         var enemy = target == null ? null : target.TryCast<Dam_EnemyDamageBase>();
-        if (enemy != null) RememberAttacker(enemy, owner.Lookup, kind);
         bool sentry = ToolStatsTracker.TryCaptureSentry(owner.Lookup, out IntPtr sentryPointer, out uint sentrySearchId);
+        if (enemy != null) RememberAttacker(enemy, owner.Lookup, kind);
+        if (enemy != null) HostKills.Hint(enemy.Pointer, owner.Lookup,
+            sentry ? HostKillBridge.CauseSentry : HostKillBridge.HostCause(kind), HostKillBridge.SleepUnknown);
         bool remote = !sentry && !owner.IsLocal && !owner.IsBot;
         InventorySlot slot = kind == DamageKind.Melee || kind == DamageKind.Push
             ? InventorySlot.GearMelee
@@ -728,6 +732,10 @@ internal static class CombatTracker
         EnemyDeathLedger.Scope scope = null;
         if (known && enemy?.Owner != null && Store.TryGet(lookup, out _) && SNet.IsMaster)
         {
+            // Only a mine with a known core owner is certain; the 3-second recent-attack cache is
+            // not a reliable mine owner and must never be hinted as host authority.
+            if (ToolStatsTracker.IsMineBlastActive && lookup != 0UL)
+                HostKills.Hint(enemy.Pointer, lookup, HostKillBridge.CauseExplosion, HostKillBridge.SleepUnknown);
             RememberAttacker(enemy, lookup, DamageKind.Explosion);
             scope = Deaths.Begin(enemy.Pointer, lookup, DamageKind.Explosion, ReadSleeping(enemy), before);
         }
@@ -779,6 +787,10 @@ internal static class CombatTracker
             var weapon = mineBlast && !ToolStatsTracker.IsEquipmentMineBlast
                 ? null
                 : ResolveWeapon(player, attacker, (InventorySlot)attackSlot);
+            // The mine's own core owner outranks the global recent-attack lookup; a blast attributed
+            // only by the 3-second window is kept for the panel's damage row but never hinted.
+            if (mineBlast && mineOwner != 0UL)
+                HostKills.Hint(enemy.Pointer, mineOwner, HostKillBridge.CauseExplosion, HostKillBridge.SleepUnknown);
             RememberAttacker(enemy, attackerLookup, DamageKind.Explosion);
             player.RecordDamage(weapon, loss, victim != null);
             if (enemy != null) EnemyCredits.Add(enemy.Pointer, player.Lookup, loss);
@@ -841,6 +853,20 @@ internal static class CombatTracker
     private static readonly Dictionary<IntPtr, ulong> LastAttacker = new Dictionary<IntPtr, ulong>();
     private static readonly Dictionary<IntPtr, DamageKind> LastDamageKind = new Dictionary<IntPtr, DamageKind>();
     private static readonly EnemyDeathLedger Deaths = new EnemyDeathLedger();
+
+    // 1.19.98: optional reflection bridge to HawCore's built-in single-death attribution. While the
+    // host's sink is active, legacy death hooks yield and AwardKill is reached only through this event.
+    internal static readonly HostKillBridge HostKills = new HostKillBridge(
+        () => SNet.IsMaster,
+        lookup => CombatSync.HasHostKillRow(lookup),
+        health => KillClassifier.Classify(health,
+            Plugin.KillMinorMaxHealth != null ? Plugin.KillMinorMaxHealth.Value : KillClassifier.DefaultMinorMaxHealth,
+            Plugin.KillEliteMaxHealth != null ? Plugin.KillEliteMaxHealth.Value : KillClassifier.DefaultEliteMaxHealth),
+        (sessionToken, seq, globalId, killerLookup, maxHealth, cause, isScout, sleeping, remote)
+            => AwardKill(IntPtr.Zero, killerLookup, maxHealth, isScout,
+                HostKillBridge.PanelCause(cause), HostKillBridge.PanelSleeping(sleeping), true),
+        message => Plugin.Logger?.LogInfo(message),
+        HawCoreLink.DiscoverConsumer);
     private static readonly PendingSpawns PendingEnemySpawns = new PendingSpawns();
     // The frame each enemy last had an attack broken in, so the push and the damage it comes with
     // reported inside one frame still count as the one interrupt they are.
@@ -1021,9 +1047,12 @@ internal static class CombatTracker
         AwardKill(enemy, attacker, healthMax, isScout, DamageKind.Unknown, null);
     }
 
-    private static void AwardKill(IntPtr enemy, ulong attacker, float healthMax, bool isScout, DamageKind cause, bool? sleeping)
+    private static void AwardKill(IntPtr enemy, ulong attacker, float healthMax, bool isScout, DamageKind cause, bool? sleeping, bool unified = false)
     {
         LastAttacker.Remove(enemy); LastDamageKind.Remove(enemy);
+        // 1.19.98: with the host's unified sink active, the single AwardKill entry is the one reached
+        // from SubscribeHostKills; old death hooks keep their ledgers but do not credit a second time.
+        if (!unified && HostKills.UnifiedHostActive) return;
         if (!Store.TryGet(attacker, out CombatPlayer player)) return;
         double minor = Plugin.KillMinorMaxHealth != null ? Plugin.KillMinorMaxHealth.Value : KillClassifier.DefaultMinorMaxHealth;
         double elite = Plugin.KillEliteMaxHealth != null ? Plugin.KillEliteMaxHealth.Value : KillClassifier.DefaultEliteMaxHealth;
@@ -1188,6 +1217,7 @@ internal static class CombatTracker
             // frame can refuse - so a host that was demoted and promoted again inside one round cannot pass a start/end
             // comparison and publish a complete total it did not have. The figure itself begins at the expedition edge
             // (`Spawns.Begin` in `ObserveState`), never here: `Generating -> InLevel` is the same round and clears nothing.
+            HostKills.Refresh();
             Spawns.NoteRole(SNet.IsMaster);
             var agents = PlayerManager.PlayerAgentsInLevel;
             if (agents == null) return;

@@ -99,6 +99,9 @@ internal static class CombatSync
     }
 
     internal static bool HasSnapshot(ulong lookup) => Exchange.HasSnapshot(lookup);
+    // 1.19.98: a delivered host v8 row is the trusted kill line for that owner; HawCore remote events
+    // must never be added on top of it, nor overwrite it.
+    internal static bool HasHostKillRow(ulong lookup) => Exchange.HasHostSnapshot(lookup);
     internal static uint Generation => Exchange.Generation;
     internal static uint GenerationOf(ulong lookup) => Exchange.GenerationOf(lookup);
 
@@ -764,6 +767,7 @@ internal static class CombatSync
         bool estimated = SharesAreEstimated(rows);
         for (int index = 0; index < rows.Count; index++)
             if (rows[index] != null && rows[index].Total != null) rows[index].Total.SquadDamageEstimated = estimated;
+        CombatTracker.HostKills.ApplyView(rows);
         return rows;
     }
 

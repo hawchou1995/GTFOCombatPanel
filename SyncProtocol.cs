@@ -320,6 +320,8 @@ public static class SyncProtocol
         if (kinds.Total != impact.SelfSupplyUses || kinds.Ammo != impact.SelfAmmoUses) return false;
         impact.SelfToolUses = kinds.Tool;
         impact.SelfMedicalUses = kinds.Medical;
+        // A peer split describes its numbers, not whole-run coverage.
+        impact.SelfMedicalComplete = false;
         impact.SelfSupplyKindsKnown = true;
         return true;
     }
@@ -686,7 +688,7 @@ public static class SyncProtocol
             impact.SelfToolUses = 0; impact.SelfMedicalUses = 0; impact.SelfSupplyKindsKnown = false;
             // 1.19.41: the split (and the medical figure in it) is dropped here, so the local "confirmed" bit goes with
             // it - a confirmed flag beside a zeroed count is exactly the fabricated zero this release removes.
-            impact.SelfMedicalKnown = false;
+            impact.SelfMedicalKnown = false; impact.SelfMedicalComplete = false;
         }
         impact.SelfSupplyUses = snap.SelfSupplyUses;
         impact.SelfAmmoUses = snap.SelfAmmoUses;

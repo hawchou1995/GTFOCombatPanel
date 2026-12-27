@@ -583,6 +583,39 @@ public static class CombatStrings
             ? Compound(efficiency, Count(ammo), Count(0), medicalKnown ? Count(0) : Unknown)
             : Compound(efficiency, Count(ammo), Unknown, Unknown);
     }
+    // The game-facing board prints the confirmed medical count as an integer (1.19.97: no lower-bound prefix).
+    // Keep the released SupplyCell overload as-is for external callers and archived-format tests.
+    public static string SupplyCellWithCoverage(string efficiency,long totalUses,long ammoUses,long toolUses,long medicalUses,bool kindsKnown,bool complete)
+    {
+        long total=Math.Max(0,totalUses),ammo=Math.Max(0,ammoUses),tool=Math.Max(0,toolUses),medical=Math.Max(0,medicalUses);
+        // No remote receipt or split establishes a zero. If the locally proven run was entirely covered, show it.
+        if(total==0&&ammo==0&&tool==0&&medical==0)
+            return complete?Compound(efficiency,kindsKnown?Count(0):Unknown,kindsKnown?Count(0):Unknown,Count(0)):efficiency;
+        // Reject contradictions before the unsplit-pair fallback: independent coverage cannot make an impossible
+        // split into a measured zero. Subtraction after each bound test avoids overflow.
+        if(ammo>total||tool>total-ammo||medical>total-ammo-tool||(kindsKnown&&medical!=total-ammo-tool))
+            return Compound(efficiency,Count(ammo),Unknown,Unknown);
+        if(kindsKnown)
+            return Compound(efficiency,Count(ammo),Count(tool),complete||medical>0?Count(medical):Unknown);
+        return SupplyCell(efficiency,total,ammo,tool,medical,false,complete);
+    }
+    // The host's positive count is an independent observation, not a split of the locally selected pair.
+    // 1.19.97: it prints as the confirmed integer and never adds to local/receipt figures; keep the original formatter for consumers, exact local coverage and the ordinary no-witness path.
+    public static string SupplyCellWithHostObservation(string efficiency, long totalUses, long ammoUses, long toolUses,
+        long medicalUses, bool kindsKnown, bool complete, long hostMedicalObserved)
+    {
+        if (complete || hostMedicalObserved <= 0)
+            return SupplyCellWithCoverage(efficiency,totalUses,ammoUses,toolUses,medicalUses,kindsKnown,complete);
+        long total=Math.Max(0,totalUses),ammo=Math.Max(0,ammoUses),tool=Math.Max(0,toolUses),medical=Math.Max(0,medicalUses);
+        bool consistent = kindsKnown && ammo<=total && tool<=total-ammo && medical==total-ammo-tool;
+        long ownBound = consistent ? medical : 0;
+        if (ownBound >= hostMedicalObserved)
+            return SupplyCellWithCoverage(efficiency,totalUses,ammoUses,toolUses,medicalUses,kindsKnown,complete);
+        // The chosen host witness might overlap all or part of the native/receipt observations.
+        // In particular, do not add it to the total or invent a tool split to make it sum.
+        return Compound(efficiency, total>0?Count(ammo):Unknown, consistent?Count(tool):Unknown,
+            Count(hostMedicalObserved));
+    }
     // The supply row's label, in the two texts the archived settlement files are keyed by.
     public static string SupplyRowLabel { get { return Pick("补给效率 / 弹药包 / 工具包 / 血包", "Supply efficiency / ammo / tool / med"); } }
     // 1.19.60: the released three-field label and the three-field cell beside it are **public API only** now - the

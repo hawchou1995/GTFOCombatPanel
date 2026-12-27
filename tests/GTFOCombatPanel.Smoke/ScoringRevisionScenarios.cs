@@ -212,7 +212,7 @@ internal static partial class Program
             "the supply cell shows utilization and known pack kinds without claiming an unobserved medical zero");
         supplyCounters.CreditSelfSupply(SupplyPackKind.Medical);
         Check(ImpactBoard.MetricFields(supplyEntry, ImpactMetric.SupplyEfficiency, KillTier.Minor, false, true)[0] == "30.0% / 1 / 0 / 1",
-            "a confirmed medkit receipt fills the last field without changing giver efficiency");
+            "a confirmed medkit count fills the confirmed medical field without changing giver efficiency");
         var efficiencyOnly = new ImpactCounters();
         efficiencyOnly.RecordSupply(30, 100);
         var efficiencyEntry = new ImpactEntry(new ImpactInput { Name = "NoOwnUse", Counters = efficiencyOnly }, null, null, 40, 1, ImpactRating.Supply, (int)ImpactMetric.SupplyEfficiency);

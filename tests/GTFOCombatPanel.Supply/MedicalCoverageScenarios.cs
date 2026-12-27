@@ -427,7 +427,7 @@ internal static class MedicalCoverageScenarios
             "the panel calls it before `ObserveState` snapshots the settlement rows, so the page and the HUD read one answer");
         check(refresh >= 0 && refresh == panel.LastIndexOf("SupplyTracker.RefreshMedicalCoverage();", StringComparison.Ordinal),
             "once per frame, like the remote ledger's own flush beside it");
-        check(counters.Contains("public void SetMedicalCoverage(bool covered) { SelfMedicalKnown = SelfMedicalCredited || covered; }"),
+        check(counters.Contains("public void SetMedicalCoverage(bool covered) { SelfMedicalComplete = covered; SelfMedicalKnown = SelfMedicalCredited || covered; }"),
             "the answer is the sticky credit or this frame's coverage, so a credited row is never withdrawn by a refresh");
         check(!tracker.Contains("IsBot) return true") && !coverage.Contains("IsBot"),
             "and no rule anywhere reads 'there is a bot, so the figure is known'");

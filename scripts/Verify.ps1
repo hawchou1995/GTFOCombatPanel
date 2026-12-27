@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$DotnetExe = 'dotnet',
     [string]$GTFO_DIR = $env:GTFO_DIR,
@@ -49,7 +49,7 @@ try {
     Write-Host "EWC_DIR=$ewcDirectory; EWC_PRESENT=$(Test-Path -LiteralPath $selectedEwcDll); BRIDGE_DISABLED=$DisableEwcBridge"
     Write-Host 'Building against the installed GTFO BepInEx and Interop assemblies...'
     $outputPath = $BuildOutputDirectory.TrimEnd('\') + '\'
-    & $DotnetExe build $pluginProject --configuration Release --verbosity minimal "-p:GTFO_DIR=$GTFO_DIR" "-p:EWC_DIR=$ewcDirectory" "-p:OutputPath=$outputPath" "-p:DebugType=None" "-p:DebugSymbols=false"
+    & $DotnetExe build $pluginProject --configuration Release --verbosity minimal "-p:GTFO_DIR=$GTFO_DIR" "-p:EWC_DIR=$ewcDirectory" "-p:OutputPath=$outputPath"
     if ($LASTEXITCODE -ne 0) { throw "Plugin build failed with exit code $LASTEXITCODE" }
     if (-not (Test-Path -LiteralPath $pluginDll -PathType Leaf)) { throw "Build did not produce $pluginDll" }
     & (Join-Path $PSScriptRoot 'Test-ScoutHookSafety.ps1') -PluginDll $pluginDll -CecilDll (Join-Path $GTFO_DIR 'BepInEx\core\Mono.Cecil.dll')
@@ -58,9 +58,10 @@ try {
     # that does not have EWC at all. The projectile bridge is always compiled in instead, and binds EWC's
     # public events by reflection at runtime - so dropping the reference must not drop the capability.
     if ($pluginReferences -contains 'ExtraWeaponCustomization') { throw 'The public plugin must not reference ExtraWeaponCustomization.' }
-    $publicAssembly = [Reflection.Assembly]::LoadFrom($pluginDll)
-    $bridgeType = $publicAssembly.GetType('HawChow.GTFOCombatPanel.EwcProjectileBridge', $false)
-    if ($null -eq $bridgeType) { throw 'The dependency-free EWC projectile bridge must be compiled into every build.' }
+    [Reflection.Assembly]::LoadFrom((Join-Path $GTFO_DIR 'BepInEx\core\Mono.Cecil.dll')) | Out-Null
+    $module = [Mono.Cecil.ModuleDefinition]::ReadModule($pluginDll)
+    $bridgeType = @($module.Types | Where-Object { $_.FullName -eq 'HawChow.GTFOCombatPanel.EwcProjectileBridge' })
+    if ($bridgeType.Count -ne 1) { throw 'The dependency-free EWC projectile bridge must be compiled into every build.' }
     Write-Host 'OPTIONAL_EWC_BRIDGE: PASS (no assembly reference; runtime event binding compiled in)'
     if ($DisableEwcBridge) { Write-Host 'EWC_API_CONTRACT: skipped by -DisableEwcBridge' }
     elseif (Test-Path -LiteralPath $selectedEwcDll -PathType Leaf) {
@@ -88,18 +89,21 @@ try {
     & $DotnetExe run --project (Join-Path $projectRoot 'tests\GTFOCombatPanel.Scan\GTFOCombatPanel.Scan.csproj') --configuration Release --verbosity minimal
     if ($LASTEXITCODE -ne 0) { throw "Scan pipeline tests failed with exit code $LASTEXITCODE" }
 
-    $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
     # The expected version is read from the plugin itself, so this check cannot go stale the next time the
     # version is bumped: the package and the DLL are compared against the one place the version is written.
-    $pluginInfo = Get-Content -LiteralPath (Join-Path $projectRoot 'PluginInfo.cs') -Raw
+    $pluginInfo = Get-Content -LiteralPath (Join-Path $projectRoot 'PluginInfo.cs') -Raw -Encoding UTF8
     $pluginVersion = [regex]::Match($pluginInfo, 'Version\s*=\s*"([^"]+)"').Groups[1].Value
     if ($manifest.name -ne 'CombatPanel' -or $manifest.version_number -ne $pluginVersion) {
         throw "Thunderstore package name/version mismatch: the manifest says '$($manifest.version_number)', the plugin says '$pluginVersion'."
     }
     $hawManifest = Join-Path (Split-Path $projectRoot -Parent) 'HawCore/Thunderstore/manifest.json'
-    $hawVersion = if (Test-Path -LiteralPath $hawManifest) { (Get-Content -Raw -LiteralPath $hawManifest | ConvertFrom-Json).version_number } else { '1.1.5' }
-    if ($manifest.dependencies.Count -ne 2 -or $manifest.dependencies[0] -ne 'BepInEx-BepInExPack_GTFO-3.2.4' -or $manifest.dependencies[1] -ne "HawChow-HawCore-$hawVersion") {
-        throw "Package must depend on the BepInEx GTFO pack and HawChow-HawCore-$hawVersion."
+    $fixture = Join-Path $projectRoot 'HawCore/Thunderstore/manifest.json'
+    if (Test-Path -LiteralPath $fixture) { $hawManifest = $fixture }
+    if (-not (Test-Path -LiteralPath $hawManifest)) { throw 'A verified HawCore manifest is required for dependency validation.' }
+    $hawVersion = (Get-Content -Raw -Encoding UTF8 -LiteralPath $hawManifest | ConvertFrom-Json).version_number
+    if ($manifest.dependencies.Count -ne 2 -or $manifest.dependencies[0] -ne 'BepInEx-BepInExPack_GTFO-3.2.4' -or $manifest.dependencies[1] -ne 'HawChow-HawCore-1.1.8' -or [version]$hawVersion -lt [version]'1.1.8') {
+        throw 'Package must depend only on the BepInEx GTFO pack and the established minimum HawChow-HawCore-1.1.8; the available core must satisfy it.'
     }
     if ($manifest.description.Length -gt 256) {
         throw "Thunderstore rejects a manifest description longer than 256 characters; this one is $($manifest.description.Length)."
@@ -264,7 +268,7 @@ try {
         throw 'Static source check: EvidenceOf must not contain an unproven-pass branch (no `return SquadEvidence.Broadcast;`, no `Broadcast = 3`), and must keep the bounded probe (`ProbesSent(peer) < ProbeBudget`) behind the allowlist. A peer that has not proved itself is probed a bounded number of times, never broadcast to.'
     }
     Write-Host 'SQUAD_PROBE_BUDGET_STATIC: PASS (static source check; not a runtime behaviour proof)'
-    $fontSource = Get-Content (Join-Path $projectRoot 'HudTable.cs') -Raw
+    $fontSource = Get-Content (Join-Path $projectRoot 'HudTable.cs') -Raw -Encoding UTF8
     $hasTmpDefault = $fontSource.Contains('TMP_Settings.defaultFontAsset')
     $reusesTmpSourceFont = $fontSource.Contains('sourceFontFile')
     $checksDirectCjkGlyphs = $fontSource.Contains("HasCharacter('任', false, false)")
@@ -374,7 +378,7 @@ try {
         $supplyCode.Contains('if (Anchor.Frozen && !_coverageFinalLogged)') -and `
         $supplyCode.Contains('Note("medical-coverage-final",')
     $latchesPerRun = $supplyCode.Contains('Anchor.Clear();') -and $supplyCode.Contains('ResetCoverage(); }')
-    $answerIsWithdrawable = $impactCode.Contains('public void SetMedicalCoverage(bool covered) { SelfMedicalKnown = SelfMedicalCredited || covered; }')
+    $answerIsWithdrawable = $impactCode.Contains('public void SetMedicalCoverage(bool covered) { SelfMedicalComplete = covered; SelfMedicalKnown = SelfMedicalCredited || covered; }')
     if (-not $refreshesOnce -or -not $refreshBeforeSnapshot -or -not $ruleNeedsTheRun -or -not $unclaimedIsDiagnostic -or `
         -not $noBotShortcut -or -not $factsAreObserved -or -not $refreshAsksTheRule -or -not $runIsAnchored -or `
         -not $rosterIsThreeValued -or -not $lostApplicationAndGiveAreCounted -or -not $runSettlesOnce -or `
@@ -462,6 +466,26 @@ try {
         throw 'A disinfection pack is not a supply use and must enter no supply efficiency: no plan/delivery rule, no infection read, no `Record(scope.Giver, use, "disinfection")`, no zero-before/removed-after change and no `disinfection` supply kind anywhere in the tracker or the rule file - while the give''s own scope stays (published only after the receiver it answers for was read, popped exactly by its finalizer, with the nesting and a begin that threw both leaving nothing standing), the guard stays on both halves of the heal, a heal inside a give is still only an excluded ledger number, and the named-slot installer remains its only binding.'
     }
     Write-Host 'SUPPLY_DISINFECTION_OUT_OF_EFFICIENCY: PASS (static source check; the behaviour - no sample for a give alone, the packs'' count and mean unchanged beside it, no pack claimed from it, the next heal measured again - is asserted by the supply suite)'
+
+    # 1.19.98: host kill attribution is reached through the reflected HawCore Consumer; keep one
+    # AwardKill entry, no compile-time HawCore reference, and certain attribution only.
+    $bridgeSource = Get-Content (Join-Path $projectRoot 'HostKillSync.cs') -Raw
+    $trackerSource = Get-Content (Join-Path $projectRoot 'CombatTracker.cs') -Raw
+    $coreSource = Get-Content (Join-Path $projectRoot 'HawCoreLink.cs') -Raw
+    $awardDeclarations = ([regex]::Matches($trackerSource, 'private static void AwardKill\(')).Count
+    $noHardReference = -not ($bridgeSource -match '(?m)^\s*using\s+HawCore' -or $coreSource -match '(?m)^\s*using\s+HawCore')
+    $hostKillWiring = $trackerSource.Contains('if (!unified && HostKills.UnifiedHostActive) return;') -and `
+        $trackerSource.Contains('HostKills.Refresh();') -and $coreSource.Contains('DiscoverConsumer') -and `
+        $bridgeSource.Contains('HostKillCaptureActive') -and $bridgeSource.Contains('HintHostKill') -and `
+        $bridgeSource.Contains('SubscribeHostKills') -and $bridgeSource.Contains('if (globalId == 0)')
+    $mineOwnerOnly = $trackerSource.Contains('if (mineBlast && mineOwner != 0UL)') -and `
+        -not $trackerSource.Contains('HostKills.Hint(enemy, attackerLookup')
+    $pluginRefs = $pluginReferences
+    if ($awardDeclarations -ne 1 -or -not $noHardReference -or -not $hostKillWiring -or -not $mineOwnerOnly -or `
+        $pluginRefs -contains 'HawCore') {
+        throw 'Host kill unification must keep one AwardKill entry, reflect only the optional HawCore Consumer, honour zero global ids on the local sink, and hint only certain mine ownership.'
+    }
+    Write-Host 'HOST_KILL_UNIFIED_SINK: PASS (static source + assembly reference check; the behaviour is asserted by the smoke suite)'
     Write-Host 'VERIFY: PASS'
 }
 finally {
