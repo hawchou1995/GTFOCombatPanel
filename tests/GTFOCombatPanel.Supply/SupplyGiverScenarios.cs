@@ -58,6 +58,13 @@ internal static class SupplyGiverScenarios
             // 1.19.74: a zero this machine counted is a counted zero, and only then. The rule, the display it feeds and
             // the ledger facts it reads are exercised apart from the game; the roster read is asserted as source shape.
             MedicalCoverageScenarios.Run(Check);
+            // The all-zero supply split: six local ammo/tool hook slots are required, verified once at the
+            // run edge, sticky on gaps, and the frame refresh may not run reflection; medical coverage alone
+            // never confirms the ammo/tool split.
+            SupplyCoverageScenarios.Run(Check);
+            // 1.19.20 network supply evidence: per-receiver/kind local ammo/tool bits, local medical contribution
+            // from confirmed PackApplyResult.Applied receivers, and the host's independent no-medical negative.
+            SupplyNetworkEvidenceScenarios.Run(Check);
             // 1.19.76: what one pack's plan is worth in the receiver's own units, and what is *not* a supply use at
             // all. The rules are driven here; the wiring that reaches them is asserted as source shape inside the
             // same scenario and, positively, on the built DLL by `DisinfectionWiringScenarios` below.
@@ -70,6 +77,7 @@ internal static class SupplyGiverScenarios
             // deleted sample cannot be written back by any call - not merely by one banned name - and the heal's
             // guard still stands in front of the average.
             DisinfectionWiringScenarios.Run(Check);
+            RemotePackFallbackScenarios.Run(Check);
             TheApplicationBracketIsWiredIntoTheTracker();
             TheHealthKindRuleIsWiredIntoTheTracker();
             // The registration itself: the pack bracket's finalizer has to reach Harmony's *finalizer* slot, not
@@ -1059,8 +1067,8 @@ internal static class SupplyGiverScenarios
         // path the recorded Survival host was missing.
         string evidence = Code(File.ReadAllText(Path.Combine(root, "MedicalPackEvidence.cs")));
         string hooks = Code(File.ReadAllText(Path.Combine(root, "SupplyPatches.cs")));
-        string plugin = Code(File.ReadAllText(Path.Combine(root, "Plugin.cs")));
-        string panel = Code(File.ReadAllText(Path.Combine(root, "PanelBehaviour.cs")));
+        string plugin = Code(File.ReadAllText(Path.GetFullPath(Path.Combine(root, "..", "core", "HawCore", "Plugin.cs"))));
+        string runtime = Code(File.ReadAllText(Path.GetFullPath(Path.Combine(root, "..", "core", "HawCore", "Modules", "CombatSharing", "CombatSharingRuntime.cs"))));
         Check(tracker.Contains("if (NoteRemotePack(change, use)) return;"),
             "a heal this machine did not bracket is handed to the one evidence path, which answers whether it owns the heal");
         Check(tracker.Contains("if (giver.IsLocal || (SNet.IsMaster && giver.IsBot)) return false;"),
@@ -1071,11 +1079,13 @@ internal static class SupplyGiverScenarios
             "only a receiver row this machine publishes is written: the receiver's row, never the giver's");
         Check(!tracker.Contains("ShouldTrack(owner)"),
             "while the bracket's own credit path stays ungated on tracking, so a client's real application still reaches the teammate's row");
-        Check(tracker.Contains("ResourcePackFirstPerson pack = slot.Instance.TryCast<ResourcePackFirstPerson>();")
-              && tracker.Contains("if (pack == null) { Note(\"pack-read-unverified-kind\", \"[MEDICAL TRACE] synchronized item has no verified native pack kind; no remote pack counted\"); return false; }"),
-            "the pack's kind is read off the game's own pack item, so another mod's item is unreadable instead of being counted");
-        Check(tracker.Contains("PackType = (int)pack.m_packType,") && tracker.Contains("Uses = charges.BulletsInPack,"),
-            "and the credential is the pair the game already keeps on that player's storage: the item's m_packType and the charges left in it");
+        Check(tracker.Contains("ResourcePackFirstPerson pack = item != null ? item.TryCast<ResourcePackFirstPerson>() : null;")
+              && tracker.Contains("List<int> prefabKinds = pack == null ? LoadedPrefabKinds(slot.ItemID) : null;")
+              && tracker.Contains("if (!ResourcePackKindResolver.TryResolve(pack != null, pack != null ? (int)pack.m_packType : 0, prefabKinds, out int packType))")
+              && tracker.Contains("Note(\"pack-read-unverified-kind\", \"[MEDICAL TRACE] synchronized item has no verified native pack kind; no remote pack counted\");"),
+            "the pack's kind is read off the game's own pack item, or when the synced instance has no ResourcePackFirstPerson component from the loaded prefabs of the same item id; a pack with no kind or conflicting kinds stays unreadable instead of being guessed");
+        Check(tracker.Contains("PackType = packType,") && tracker.Contains("Uses = charges.BulletsInPack,"),
+            "and the credential is the pair the game already keeps on that player's storage: the item's native pack kind and the charges left in it");
         Check(tracker.Contains("if (!Remote.NoteHeal(giver.Lookup, receiver.Lookup, Now()))")
               && tracker.Contains("\"pack-remote-unheld\""),
             "the heal is handed to the ledger the cases above drive, and a heal the ledger refuses prints the honest line (`pack-remote-unheld`) instead of a candidate one - and only handed either way: this callback writes no row");
@@ -1112,10 +1122,10 @@ internal static class SupplyGiverScenarios
         Check(evidence.Contains("if (row.Open != null) Decide(row, row.Open);"),
             "a new charge closes the previous set first, so two adjacent packs never share a callback");
         Check(tracker.Contains("Remote.Settle(Now());") && tracker.Contains("internal static void SettleRemotePacks()")
-              && panel.Contains("SupplyTracker.SettleRemotePacks();"),
-            "and the close is a real call on the frame: `PanelBehaviour.Update` flushes the ledger, so a sequence with no further callback still settles");
-        Check(panel.IndexOf("SupplyTracker.SettleRemotePacks();", StringComparison.Ordinal)
-              == panel.LastIndexOf("SupplyTracker.SettleRemotePacks();", StringComparison.Ordinal),
+              && runtime.Contains("SupplyTracker.SettleRemotePacks();"),
+            "and the close is a real call on the frame: `CombatSharingRuntime.Tick` flushes the ledger, so a sequence with no further callback still settles");
+        Check(runtime.IndexOf("SupplyTracker.SettleRemotePacks();", StringComparison.Ordinal)
+              == runtime.LastIndexOf("SupplyTracker.SettleRemotePacks();", StringComparison.Ordinal),
             "and it flushes once per frame: a second call with the same clock settles nothing, and the reset in that same frame empties the ledger the second call would have read");
         Check(tracker.Contains("\"pack-remote-credited\"") && tracker.Contains("\"pack-remote-conflict\"")
               && tracker.Contains("\"pack-remote-unmatched\"") && tracker.Contains("\"pack-remote-unpaired\"")
@@ -1127,8 +1137,8 @@ internal static class SupplyGiverScenarios
             "and it is registered in the NAMED postfix slot - the shape whose positional form once put the pack bracket's finalizer into ApplyTranspilers");
         Check(hooks.Contains("SupplyTracker.ObserveResourcePack(data.PlayerLookup)"),
             "the sync hands exactly the player it names to the production reading");
-        Check(plugin.Contains("PackChargePatches.Install(harmony);"),
-            "and the plugin installs it after `PatchAll`, so a missing target degrades into a diagnostic instead of a failed load");
+        Check(runtime.Contains("PackChargePatches.Install(harmony);") && plugin.Contains("CombatSharingRuntime.Install(harmony);"),
+            "and the core installs the pack-charge hooks from `HawCorePlugin.Load` through `CombatSharingRuntime.Install`, so a missing target degrades into a diagnostic instead of a failed load");
     }
 
     private static string Code(string text)

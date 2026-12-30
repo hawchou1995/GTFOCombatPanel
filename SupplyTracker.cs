@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using Gear;
 using Player;
 using SNetwork;
+using HarmonyLib;
 
 namespace HawChow.GTFOCombatPanel;
 
@@ -27,6 +28,9 @@ internal static class SupplyTracker
         internal IntPtr Storage;
         internal SupplyUse Use = new SupplyUse();
         internal bool Tool;
+        // 1.19.20: which channel this scope touched, so a capture gap can withdraw only the kind it belongs to
+        // when that is certain (Class = Tool, Standard/Special = Ammo); neither flag means unknown (both withdrawn).
+        internal bool Ammo;
     }
 
     internal sealed class AmmoChange
@@ -71,6 +75,20 @@ internal static class SupplyTracker
     // belongs to (the ledger itself stays plain numbers so its policy can be exercised without the game).
     private static readonly SupplyGiveLedger Gives = new SupplyGiveLedger();
     private static readonly Dictionary<ulong, SNet_Player> PackUsers = new Dictionary<ulong, SNet_Player>();
+    // 1.19.20: the current roster by lookup (for the three network-evidence entry points) and the per-run proofs:
+    // local ammo/tool observation by receiver/kind, local medical contribution by receiver, and the host's
+    // independent no-medical negative evidence. All are pure managed ledgers reset with the run.
+    private static readonly Dictionary<ulong, SNet_Player> RosterPlayers = new Dictionary<ulong, SNet_Player>();
+    private static readonly LocalSupplyLedger LocalSupply = new LocalSupplyLedger();
+    private static readonly LocalMedicalLedger LocalMedical = new LocalMedicalLedger();
+    private static readonly HostMedicalNegative HostNegative = new HostMedicalNegative();
+    private static bool _medicalHooksComplete;
+    // 1.19.20: the slotted roster's lookups, read on the main thread once per in-level frame. The buffer is cleared
+    // before every read and handed to `NoteRoster` synchronously only (it copies the lookups into its own sets and
+    // keeps no reference), so the frame path allocates nothing and a stale list can never pose as this frame's
+    // roster. A roster larger than the fixed bound simply leaves the extra seats unconfirmed.
+    private const int RosterLookupLimit = 16;
+    private static readonly List<ulong> RosterLookups = new List<ulong>(8);
 
     // 1.19.41: the medical pack count. A pack is consumed by the native *application* bracket - `ApplyPack()`
     // for a human, `ApplyPackBot(owner, receiver, item)` for a bot - and never by a heal arriving.
@@ -125,7 +143,7 @@ internal static class SupplyTracker
             PackUsers[giverOwner.Lookup] = giverOwner;
             Note("ammo-give", $"an ammo give was recorded on the pack user's machine: giver={giverOwner.Lookup:X}, receiver={receiverOwner.Lookup:X}, shares={standard:0.###}/{special:0.###}/{tool:0.###}; the replicated pickup names only the receiver, so this pair is what will name the giver.");
         }
-        catch (Exception error) { Note("ammo-give-error", "supply give capture skipped: " + error.Message); }
+        catch (Exception error) { AmmoToolProof.NoteCaptureGap(); NoteSupplyGap(0UL, true, true); Note("ammo-give-error", "supply give capture skipped: " + error.Message); }
     }
 
     // 1.19.41: the native application bracket. `owner` is the pack user on this machine (`ApplyPack()` reads it
@@ -150,7 +168,7 @@ internal static class SupplyTracker
             Note("pack-apply", "the pack application bracket fired for the first time: a pack is counted by this bracket, never by the heals that follow it.");
             return Packs.Begin(user.Lookup, bot);
         }
-        catch (Exception error) { Note("pack-apply-begin", "pack application skipped: " + error.Message); return null; }
+        catch (Exception error) { LocalMedical.NoteGap(0UL); HostNegative.NoteUnattributed(); Note("pack-apply-begin", "pack application skipped: " + error.Message); return null; }
     }
 
     // One `PlayerAgent.GiveHealth(giverAgent, amountRel)` inside the bracket. The receiver is the agent the call
@@ -165,6 +183,8 @@ internal static class SupplyTracker
             SNet_Player receiverOwner = receiver != null ? receiver.Owner : null;
             if (receiverOwner == null)
             {
+                HostNegative.NoteUnattributed();
+                LocalMedical.NoteGap(0UL);
                 // 1.19.74 fix: a give that arrives inside an open bracket and cannot even be named is not nothing -
                 // it may be this pack's health. It is counted as an unobserved give, so the run stops calling its
                 // medical zero a counted zero instead of dropping the fact on the floor.
@@ -179,6 +199,9 @@ internal static class SupplyTracker
             {
                 if (Packs.NoteUnbracketedGive(receiverOwner.Lookup, amountRel))
                     Note("heal-without-application", "a giver-sourced heal arrived with no pack application open; it is measured for efficiency and never counted as a health pack.");
+                // 1.19.20: an unbracketed giver-sourced heal is a potential medical treatment for this receiver
+                // (never counted positive); the host's negative proof for them is withdrawn.
+                HostNegative.ObservePotentialHeal(receiverOwner.Lookup);
                 return;
             }
             // 1.19.76: a heal arriving inside a disinfection give would not be this application's health. The native
@@ -188,6 +211,7 @@ internal static class SupplyTracker
             if (IsDisinfectionGive(receiverOwner))
             {
                 Packs.NoteExcludedGive(receiverOwner.Lookup, amountRel);
+                HostNegative.ObservePotentialHeal(receiverOwner.Lookup);
                 Note("disinfection-heal", "a heal arrived inside a disinfection give: it is counted as an excluded give and never as this application's health pack, and it is not measured as a heal either - a disinfection pack is not a supply use and enters no efficiency average.");
                 return;
             }
@@ -197,6 +221,9 @@ internal static class SupplyTracker
             if (!Packs.NoteGive(bracket, receiverOwner.Lookup, amountRel, giverAgrees))
             {
                 if (!giverAgrees) Note("pack-give-mismatch", "a give named a giver other than the pack's user, so it is not counted as this pack's health.");
+                HostNegative.ObservePotentialHeal(receiverOwner.Lookup);
+                HostNegative.NoteUnattributed();
+                LocalMedical.NoteGap(0UL);
                 return;
             }
             // The receiver's own row is what the pack is credited to when the bracket closes.
@@ -207,6 +234,8 @@ internal static class SupplyTracker
             // 1.19.74 fix: an exception while capturing a give means this machine does not know what it saw. Inside an
             // open bracket that is an unobserved give, not a silent drop.
             if (bracket != null) Packs.NoteUnobservedGive();
+            HostNegative.NoteUnattributed();
+            LocalMedical.NoteGap(0UL);
             Note("pack-give", "pack give skipped: " + error.Message + (bracket != null
                 ? "; it is counted as an unobserved give, so the run's medical zero is no longer claimed as a count"
                 : string.Empty) + ".");
@@ -237,6 +266,11 @@ internal static class SupplyTracker
         try
         {
             PackApplyResult result = Packs.End(bracket, error);
+            // 1.19.20: the local application-source contribution and the host's negative proof see every bracket
+            // result (Applied, Empty, Invalid) before the legacy medical-coverage branch returns.
+            LocalApplicationRole role = ApplicationRole(result);
+            LocalMedical.Record(result, role);
+            NoteHostNegativeApplication(result);
             if (result.Outcome != PackApplyOutcome.Applied)
             {
                 Note("pack-apply-" + result.Outcome, "a pack application ended with outcome=" + result.Outcome
@@ -263,7 +297,65 @@ internal static class SupplyTracker
                 + ", intendedRel=" + result.IntendedRel.ToString("0.####")
                 + "; the pack's user is credited nothing and each receiver's own row gets one pack.");
         }
-        catch (Exception captureError) { Note("pack-apply-end", "pack application result skipped: " + captureError.Message); }
+        catch (Exception captureError) { LocalMedical.NoteGap(0UL); HostNegative.NoteUnattributed(); Note("pack-apply-end", "pack application result skipped: " + captureError.Message); }
+    }
+
+    // 1.19.20: the actual role of the player that opened this local bracket. Only this machine's own player or a
+    // bot the host simulates is a local source; an unnamed, mismatched or remote identity is never credited under
+    // the host's name (and withdraws that result's contribution completeness conservatively).
+    private static LocalApplicationRole ApplicationRole(PackApplyResult result)
+    {
+        if (result.Owner == 0UL || !TryKnownPlayer(result.Owner, out SNet_Player owner) || owner == null) return LocalApplicationRole.Invalid;
+        if (owner.IsLocal) return result.Bot ? LocalApplicationRole.Invalid : LocalApplicationRole.LocalPlayer;
+        if (owner.IsBot && SNet.IsMaster) return result.Bot ? LocalApplicationRole.SimulatedBot : LocalApplicationRole.Invalid;
+        return LocalApplicationRole.Remote;
+    }
+
+    private static bool TryKnownPlayer(ulong lookup, out SNet_Player owner)
+    {
+        owner = null;
+        if (lookup == 0UL) return false;
+        try { if (RosterPlayers.TryGetValue(lookup, out owner) && owner != null) return true; }
+        catch (Exception) { owner = null; }
+        try { return PackPlayers.TryGetValue(lookup, out owner) && owner != null; }
+        catch (Exception) { owner = null; return false; }
+    }
+
+    // 1.19.20: the three entry points resolve a receiver only from the current slotted roster read, never from a
+    // remembered player of another level or a departed seat.
+    private static bool RosterPlayer(ulong lookup, out SNet_Player owner)
+    {
+        owner = null;
+        if (lookup == 0UL) return false;
+        try { return RosterPlayers.TryGetValue(lookup, out owner) && owner != null; }
+        catch (Exception) { owner = null; return false; }
+    }
+
+    // The host negative proof: a locally applied pack (even an invalid/mismatched one) is a known/potential medical
+    // treatment for its named receivers; an unnamed or unattributable record withdraws everyone.
+    private static void NoteHostNegativeApplication(PackApplyResult result)
+    {
+        try
+        {
+            if (result.Unobserved > 0 || result.Mismatches > 0) HostNegative.NoteUnattributed();
+            if (result.Outcome == PackApplyOutcome.Empty) return;
+            IReadOnlyList<ulong> receivers = result.Receivers;
+            if (receivers == null || receivers.Count == 0)
+            {
+                if (result.Outcome == PackApplyOutcome.Invalid) HostNegative.NoteUnattributed();
+                return;
+            }
+            bool any = false;
+            for (int i = 0; i < receivers.Count; i++)
+            {
+                ulong receiver = receivers[i];
+                if (receiver == 0UL) { HostNegative.NoteUnattributed(); continue; }
+                HostNegative.NoteKnownMedical(receiver);
+                any = true;
+            }
+            if (!any) HostNegative.NoteUnattributed();
+        }
+        catch (Exception) { HostNegative.NoteUnattributed(); }
     }
 
     // 1.19.77: hand one proven application to the receipt ledger, so the receiving machines can write their own rows. A
@@ -308,6 +400,43 @@ internal static class SupplyTracker
         return BeginAmmo(receiver?.Owner, giver?.Owner);
     }
 
+    // 1.19.20: the existing `AmmoToolProof.NoteCaptureGap()` stays the legacy global proof; the same gap is also
+    // attributed to the local supply ledger by receiver and kind when that is certain (unknown receiver => all).
+    private static void NoteSupplyGap(ulong receiver, bool ammo, bool tool)
+    {
+        try { LocalSupply.NoteGap(receiver, ammo, tool); }
+        catch (Exception) { LocalSupply.NoteGlobalGap(); }
+    }
+
+    private static void NoteScopeGap(AmmoScope scope)
+    {
+        try
+        {
+            if (scope == null) return;
+            bool tool = scope.Tool, ammo = scope.Ammo;
+            if (!tool && !ammo) { ammo = true; tool = true; }
+            NoteSupplyGap(scope.Receiver, ammo, tool);
+        }
+        catch (Exception) { LocalSupply.NoteGlobalGap(); }
+    }
+
+    private static ulong LookupOf(SNet_Player player)
+    {
+        try { return player != null ? player.Lookup : 0UL; }
+        catch (Exception) { return 0UL; }
+    }
+
+    private static ulong HealthReceiverLookup(Dam_PlayerDamageBase receiver)
+    {
+        try
+        {
+            PlayerAgent agent = receiver != null ? receiver.Owner : null;
+            SNet_Player owner = agent != null ? agent.Owner : null;
+            return owner != null ? owner.Lookup : 0UL;
+        }
+        catch (Exception) { return 0UL; }
+    }
+
     private static AmmoScope BeginAmmo(SNet_Player receiver, SNet_Player giver)
     {
         try
@@ -316,6 +445,8 @@ internal static class SupplyTracker
                 (!CombatTracker.ShouldTrack(giver) && !CombatTracker.ShouldTrack(receiver))) return null;
             if (!PlayerBackpackManager.TryGetBackpack(receiver, out PlayerBackpack backpack) || backpack?.AmmoStorage == null)
             {
+                AmmoToolProof.NoteCaptureGap();
+                NoteSupplyGap(receiver.Lookup, true, true);
                 Note("ammo-storage", "supply skipped: receiver ammo storage is unavailable.");
                 return null;
             }
@@ -324,7 +455,7 @@ internal static class SupplyTracker
             _ammo = scope;
             return scope;
         }
-        catch (Exception error) { Note("ammo-begin", "supply capture skipped: " + error.Message); return null; }
+        catch (Exception error) { AmmoToolProof.NoteCaptureGap(); NoteSupplyGap(LookupOf(receiver), true, true); Note("ammo-begin", "supply capture skipped: " + error.Message); return null; }
     }
 
     internal static AmmoScope BeginAmmoPacket(pAmmoGive data)
@@ -333,7 +464,7 @@ internal static class SupplyTracker
         {
             Note("ammo-packet-fire", "the ammo give packet callback fired for the first time: the receiver is explicit in the packet and the giver is the pack user this machine remembered, never the machine that forwarded the packet.");
             data.targetPlayer.GetPlayer(out SNet_Player receiver);
-            if (receiver == null) return null;
+            if (receiver == null) { AmmoToolProof.NoteCaptureGap(); NoteSupplyGap(0UL, true, true); return null; }
             // A nested native callback - the authority applying the action it just performed - already named
             // the giver; that is the strongest answer and is never overridden by a remembered one.
             SNet_Player scoped = _ammo != null && _ammo.Root.Receiver == receiver.Lookup ? _ammo.Root.Giver : null;
@@ -374,9 +505,15 @@ internal static class SupplyTracker
                     Note("ammo-giver-unknown", "an ammo pickup arrived that this machine never gave and cannot attribute: it is measured, its consumption is credited to the receiver, and no efficiency is fabricated for a giver that is not known here.");
                     break;
             }
-            return BeginAmmo(receiver, giver);
+            AmmoScope scope = BeginAmmo(receiver, giver);
+            // An unattributed pickup that this machine does not track at all (a remote seat echoed to
+            // this receive callback) is not a local capture failure; only a measured scope loses its
+            // all-zero proof here. A storage/begin failure was already noted by BeginAmmo.
+            if (scope != null && source == SupplyGiverSource.None) AmmoToolProof.NoteCaptureGap();
+            if (scope != null && source == SupplyGiverSource.None) NoteSupplyGap(scope.Receiver, true, true);
+            return scope;
         }
-        catch (Exception error) { Note("ammo-packet", "supply packet skipped: " + error.Message); return null; }
+        catch (Exception error) { AmmoToolProof.NoteCaptureGap(); NoteSupplyGap(0UL, true, true); Note("ammo-packet", "supply packet skipped: " + error.Message); return null; }
     }
 
     private static SNet_Player GiverFor(SupplyGiverSource source, SNet_Player scoped, SNet_Player relayed, ulong lookup)
@@ -398,10 +535,14 @@ internal static class SupplyTracker
         {
             var root = _ammo.Root;
             root.Tool |= type == AmmoType.Class;
+            root.Ammo |= type != AmmoType.Class;
             return new AmmoChange { Root = root, Storage = storage, Type = type, Intended = intended, Before = AmmoTotal(storage, type) };
         }
         catch (Exception error)
         {
+            AmmoToolProof.NoteCaptureGap();
+            bool toolGap = type == AmmoType.Class;
+            NoteSupplyGap(_ammo != null && _ammo.Root != null ? _ammo.Root.Receiver : 0UL, !toolGap, toolGap);
             _ammo.Root.Use.AddChange(double.NaN, 0, intended);
             Note("ammo-before", "supply read failed: " + error.Message);
             return null;
@@ -414,6 +555,9 @@ internal static class SupplyTracker
         try { change.Root.Use.AddChange(change.Before, AmmoTotal(change.Storage, change.Type), change.Intended); }
         catch (Exception error)
         {
+            AmmoToolProof.NoteCaptureGap();
+            bool toolGap = change.Type == AmmoType.Class;
+            NoteSupplyGap(change.Root != null ? change.Root.Receiver : 0UL, !toolGap, toolGap);
             change.Root.Use.AddChange(double.NaN, 0, change.Intended);
             Note("ammo-after", "supply read failed: " + error.Message);
         }
@@ -431,10 +575,19 @@ internal static class SupplyTracker
     {
         if (scope == null) return;
         if (ReferenceEquals(_ammo, scope)) _ammo = scope.Previous;
+        // The native call being measured threw. That is a real capture failure even on a nested
+        // scope (a throwing receive inside the send scope), so the all-zero proof is withdrawn
+        // before any record is written.
+        if (error != null) NoteScopeGap(scope);
+        if (error != null) { AmmoToolProof.NoteCaptureGap(); return; }
         if (!ReferenceEquals(scope.Root, scope)) return; // Nested packet and sender are one use.
-        if (error != null) return;
         try
         {
+            // A measured scope that closed without a complete applied change (no PickupAmmo evidence,
+            // a read that went backwards, or an unreadable share) proves nothing about consumption:
+            // it is recorded as unobserved and must not let the run print an all-zero split.
+            if (scope.Use.Unmeasured != SupplyUseGap.None) NoteScopeGap(scope);
+            if (scope.Use.Unmeasured != SupplyUseGap.None) AmmoToolProof.NoteCaptureGap();
             Record(scope.Giver, scope.Use, scope.Tool ? "tool" : "ammo");
             // 1.19.34: the pack kind the scope observed is the kind the receiver is credited for - a pack that
             // touched the class channel is a tool pack, one that touched only Standard/Special is an ammo pack.
@@ -442,13 +595,17 @@ internal static class SupplyTracker
                 scope.Use.RecordConsumption(CombatTracker.ObservePlayer(scope.ReceiverOwner).Impact,
                     scope.Tool ? SupplyPackKind.Tool : SupplyPackKind.Ammo);
         }
-        catch (Exception captureError) { Note("ammo-record", "supply result skipped: " + captureError.Message); }
+        catch (Exception captureError) { AmmoToolProof.NoteCaptureGap(); NoteScopeGap(scope); Note("ammo-record", "supply result skipped: " + captureError.Message); }
     }
 
     internal static HealthChange CaptureHealth(Dam_PlayerDamageBase receiver, pAddHealthData data)
     {
         try
         {
+            // 1.19.20: the host negative proof must see every ReceiveAddHealth that lands on a receiver, before
+            // any early return below (state, disinfection guard, unresolved source or giver). A receiver that
+            // cannot be named withdraws everyone rather than being treated as no heal.
+            HostNegative.ObservePotentialHeal(HealthReceiverLookup(receiver));
             Note("health-fire", "the add health hook fired for the first time: a giver-sourced heal is measured around this callback.");
             if (GameStateManager.CurrentStateName != eGameStateName.InLevel || receiver == null) return null;
             PlayerAgent receiverAgent = receiver.Owner;
@@ -689,6 +846,8 @@ internal static class SupplyTracker
                 return;
             }
             PackReadingEvent observed = Remote.Observe(owner.Lookup, reading, Now());
+            if (reading.SlotCleared && observed == PackReadingEvent.SpentHealthPack)
+                Note("pack-remote-charge-cleared", "a health pack's last charge cleared the slot after its readable count dropped from 1 to 0; the baseline was kept for that last charge and it can be paired with one receiver, never with a swapped item or a zero.");
             if (observed == PackReadingEvent.SpentHealthPack)
                 Note("pack-remote-charge", "a health pack charge was really spent on another machine: charges=" + Remote.Charges + ", credited=" + Remote.Packs + ", conflicts=" + Remote.Conflicts + ", unpaired=" + Remote.Unpaired + ", unmatched=" + Remote.Unmatched + ", skipped=" + Remote.Skipped + ", duplicates=" + Remote.Duplicates + ", breaks=" + Remote.Breaks + "; the row is written when this charge's candidate set closes (the pairing window, the next charge, or a frame's flush), and only if exactly one receiver is in it.");
             else if (observed == PackReadingEvent.SpentOtherPack)
@@ -701,6 +860,8 @@ internal static class SupplyTracker
                 Note("pack-remote-swapped", "another machine's resource-pack slot now holds a different item: the previous item's candidate set was closed and the heals still waiting for it were dropped, so a syringe's patient from a tool-pack slot can never be paid by the health pack opened next.");
             else if (observed == PackReadingEvent.Retyped)
                 Note("pack-remote-retyped", "the item in another machine's resource-pack slot changed kind (the same item, another pack type): the pairing was severed for the same reason a replacement is.");
+            else if (observed == PackReadingEvent.Unreadable)
+                Note("pack-remote-sample-unreadable", "[MEDICAL TRACE] a resource pack sample could not be read (the slot holds no item while its readable charge count does not explain a last charge, or the count is unreadable); the pairing was severed and no remote pack was counted.");
         }
         catch (Exception error)
         {
@@ -795,33 +956,64 @@ internal static class SupplyTracker
     // expedition is over and the frame that flipped is long gone.
     private static bool _coverageLoggedAny, _coverageLoggedCovered, _coverageFinalLogged;
     private static string _coverageLoggedReason = string.Empty;
+    // Per-run proof for the local ammo/tool capture path: the six `SupplyPatches` slots are verified
+    // once at the run's own edge, and any capture gap observed in the run is sticky until Reset.
+    private static readonly SupplyCaptureProof AmmoToolProof = new SupplyCaptureProof();
 
     // The expedition's own edge. Called from `CombatTracker.ObserveState` right where the run resets.
-    internal static void BeginMedicalRun(bool isMaster, bool fromGenerating) => Anchor.Begin(isMaster, fromGenerating);
+    internal static void BeginMedicalRun(bool isMaster, bool fromGenerating)
+    {
+        Anchor.Begin(isMaster, fromGenerating);
+        LocalSupply.Begin(isMaster, fromGenerating);
+        LocalMedical.Begin(isMaster, fromGenerating);
+        HostNegative.Begin(isMaster, fromGenerating);
+        VerifyAmmoToolHooks();
+    }
 
     private static void ResetCoverage()
     {
         Anchor.Clear();
+        AmmoToolProof.Reset();
+        LocalSupply.Reset();
+        LocalMedical.Reset();
+        HostNegative.Reset();
+        RosterPlayers.Clear();
+        _medicalHooksComplete = false;
         _coverageLoggedAny = _coverageLoggedCovered = _coverageFinalLogged = false;
         _coverageLoggedReason = string.Empty;
     }
 
     // One read of the slotted roster, handed to the anchor as the three counts it can reason about. A refusal already
-    // latched in this run is not re-read: the state machine is monotone and reading again could only cost frames.
+    // latched in this run is not re-read by the anchor; the new ledgers still see every frame's answer (complete,
+    // unreadable or unknown) so an earlier frame can never paper over a gap.
     private static void ReadRosterEvidence()
     {
-        if (Anchor.Roster == MedicalRosterEvidence.RemoteSeatSeen || Anchor.Roster == MedicalRosterEvidence.Gap) return;
+        bool anchorNeedsRead = Anchor.Roster != MedicalRosterEvidence.RemoteSeatSeen && Anchor.Roster != MedicalRosterEvidence.Gap;
         if (SNet.Current == null || SNet.Slots?.SlottedPlayers == null)
         {
             // Not opened yet, or not readable at all. `NoteRosterRead(0, ...)` claims nothing, and the anchor only
-            // counts it as a gap when a read that did open came before it.
-            Anchor.NoteRosterRead(0, false, false);
+            // counts it as a gap when a read that did open came before it. The new ledgers treat it as a gap, and the
+            // cached roster is dropped first: an unreadable read never hands the previous frame's lookups to them.
+            RosterPlayers.Clear();
+            if (anchorNeedsRead) Anchor.NoteRosterRead(0, false, false);
+            LocalSupply.NoteRoster(false, false, null);
+            HostNegative.NoteRoster(false, false, null);
             return;
         }
         int named = 0;
         bool remote = false, unknown = false;
+        // Rebuilt from this frame's own slotted players only (no wrapper of a departed seat or an earlier level is
+        // kept) and filled into the reused main-thread buffer instead of allocating a list every frame. `NoteRoster`
+        // copies what it reads and keeps no reference to the buffer.
+        RosterPlayers.Clear();
+        RosterLookups.Clear();
         foreach (SNet_Player owner in SNet.Slots.SlottedPlayers)
         {
+            if (owner != null && owner.Lookup != 0UL)
+            {
+                RosterPlayers[owner.Lookup] = owner;
+                if (RosterLookups.Count < RosterLookupLimit) RosterLookups.Add(owner.Lookup);
+            }
             // A `null` entry is a legal empty seat; this machine's own seat and every bot the host simulates are
             // accounted for whatever their lookup is; a seat of another machine is a refusal; and a seat that is
             // occupied but cannot be named at all is an *unknown* occupancy, which is neither of those.
@@ -831,7 +1023,9 @@ internal static class SupplyTracker
             named++;
             remote = true;
         }
-        Anchor.NoteRosterRead(named, remote, unknown);
+        if (anchorNeedsRead) Anchor.NoteRosterRead(named, remote, unknown);
+        LocalSupply.NoteRoster(true, unknown, RosterLookups);
+        HostNegative.NoteRoster(true, unknown, RosterLookups);
     }
 
     internal static MedicalCoverageFacts CoverageFacts()
@@ -846,6 +1040,9 @@ internal static class SupplyTracker
             if (GameStateManager.CurrentStateName == eGameStateName.InLevel)
             {
                 Anchor.NoteFrame(master);
+                LocalSupply.NoteFrame(master);
+                LocalMedical.NoteFrame(master);
+                HostNegative.NoteFrame(master);
                 ReadRosterEvidence();
             }
         }
@@ -854,6 +1051,9 @@ internal static class SupplyTracker
             // A fact this machine could not read is never assumed: the authority is not claimed and the roster read is
             // recorded as a gap, so the answer is "no coverage" (which prints `?`) instead of an assumption.
             Anchor.NoteRosterGap();
+            LocalSupply.NoteGlobalGap();
+            LocalMedical.NoteGap(0UL);
+            HostNegative.NoteUnattributed();
             Note("pack-coverage-read", "the medical coverage facts could not be read on this frame: " + error.Message
                 + "; the roster read is counted as a gap and the authority is not claimed, so every row this machine did not credit keeps its `?` for the rest of the run.");
             master = false;
@@ -868,7 +1068,13 @@ internal static class SupplyTracker
             Packs.UnobservedGives,
             Credit.Skipped,
             Packs.UnbracketedGives);
-        if (!Anchor.Frozen && IsSettlementState()) Anchor.Freeze(facts);
+        if (!Anchor.Frozen && IsSettlementState())
+        {
+            Anchor.Freeze(facts);
+            LocalSupply.Freeze();
+            LocalMedical.Freeze();
+            HostNegative.Freeze();
+        }
         return Anchor.Frozen ? Anchor.Settled : facts;
     }
 
@@ -882,6 +1088,22 @@ internal static class SupplyTracker
         catch (Exception) { return false; }
     }
 
+    // 1.19.20: the cached roster wrappers are native IL2CPP players of the level they were read in. A disconnect
+    // back to the lobby never runs the run-edge reset, so once the game is outside both the level and its
+    // settlement screen the roster is dropped instead of letting the entry points answer for departed seats. The
+    // settlement frames keep the last in-level roster, because the settled answers are read from it.
+    private static void DropDepartedRoster()
+    {
+        if (RosterPlayers.Count == 0) return;
+        try
+        {
+            eGameStateName state = GameStateManager.CurrentStateName;
+            if (state == eGameStateName.InLevel || IsSettlementState()) return;
+        }
+        catch (Exception) { }
+        RosterPlayers.Clear();
+    }
+
     // The flush's own neighbour, called from `PanelBehaviour.Update` on the frame right after `SettleRemotePacks` and
     // before `CombatTracker.ObserveState` snapshots the settlement rows, so the page and the HUD print the same answer.
     // It never writes a figure and never withdraws a pack this machine credited - it only answers whether a row's
@@ -893,17 +1115,82 @@ internal static class SupplyTracker
     {
         MedicalCoverageFacts facts = CoverageFacts();
         bool covered = MedicalCoverage.Complete(facts);
+        // Cached per-run proof; the frame path only reads fields, never runs reflection or allocates.
+        bool zeroKinds = covered && AmmoToolProof.Complete;
+        DropDepartedRoster();
         try
         {
             foreach (CombatPlayer player in CombatTracker.Store.Players)
+            {
                 player?.Impact?.SetMedicalCoverage(covered);
+                player?.Impact?.SetZeroSupplyKindsCoverage(zeroKinds);
+            }
         }
         catch (Exception error)
         {
+            AmmoToolProof.NoteCaptureGap();
+            LocalSupply.NoteGlobalGap();
+            LocalMedical.NoteGap(0UL);
+            HostNegative.NoteUnattributed();
             Note("pack-coverage-refresh", "the medical coverage refresh was skipped: " + error.Message + "; every row this machine did not credit itself keeps its `?`.");
             return;
         }
         NoteCoverageChange(facts, covered);
+    }
+
+    // The local ammo/tool hooks are verified once per run at the run's own edge, off the frame path.
+    // `SupplyPatches` must register all six slots on their own native targets: GiveAmmoRel's
+    // Prefix+Finalizer, ReceiveAmmoGive's Prefix+Finalizer, and PickupAmmo's Prefix+Postfix. Each
+    // entry must be that patch class's own method, not merely some method on the same class; a
+    // prefix without its closing finalizer (or a pickup prefix without its postfix) cannot confirm
+    // an all-zero split.
+    private static void VerifyAmmoToolHooks()
+    {
+        SupplyPatchSlot slots = SupplyPatchSlot.None;
+        try
+        {
+            slots |= SupplyPatchSlots(typeof(PlayerAgent), nameof(PlayerAgent.GiveAmmoRel), typeof(SupplyAmmoSenderPatch),
+                SupplyPatchSlot.SenderPrefix, SupplyPatchSlot.None, SupplyPatchSlot.SenderFinalizer);
+            slots |= SupplyPatchSlots(typeof(PlayerBackpackManager), nameof(PlayerBackpackManager.ReceiveAmmoGive), typeof(SupplyAmmoReceiverPatch),
+                SupplyPatchSlot.ReceiverPrefix, SupplyPatchSlot.None, SupplyPatchSlot.ReceiverFinalizer);
+            slots |= SupplyPatchSlots(typeof(PlayerAmmoStorage), nameof(PlayerAmmoStorage.PickupAmmo), typeof(SupplyNativeAmmoPatch),
+                SupplyPatchSlot.PickupPrefix, SupplyPatchSlot.PickupPostfix, SupplyPatchSlot.None);
+        }
+        catch (Exception) { slots = SupplyPatchSlot.None; }
+        AmmoToolProof.Verify(slots);
+        // 1.19.20: the host negative proof relies on the heal entry point (`SupplyMedicalHookProbe`) and on all
+        // three application/give entry points: without them a locally applied pack could go unseen and the run
+        // would call its medical zero proven. All four flags are read once here, at the run edge.
+        _medicalHooksComplete = SupplyMedicalHookProbe.Installed()
+            && PackApplicationPatches.HumanApplyInstalled && PackApplicationPatches.BotApplyInstalled
+            && PackApplicationPatches.HealthGiveInstalled;
+        HostNegative.NoteHooks(_medicalHooksComplete);
+        Note("ammo-hooks", "local ammo/tool capture hooks verified at the run edge: slots=" + slots
+            + "; complete=" + AmmoToolProof.HooksComplete + "; checked once for this run.");
+    }
+
+    private static SupplyPatchSlot SupplyPatchSlots(Type target, string method, Type patch,
+        SupplyPatchSlot prefix, SupplyPatchSlot postfix, SupplyPatchSlot finalizer)
+    {
+        System.Reflection.MethodInfo info = AccessTools.Method(target, method);
+        HarmonyLib.Patches patches = info != null ? Harmony.GetPatchInfo(info) : null;
+        if (patches == null) return SupplyPatchSlot.None;
+        SupplyPatchSlot slots = SupplyPatchSlot.None;
+        if (HasPatch(patches.Prefixes, patch, "Prefix")) slots |= prefix;
+        if (HasPatch(patches.Postfixes, patch, "Postfix")) slots |= postfix;
+        if (HasPatch(patches.Finalizers, patch, "Finalizer")) slots |= finalizer;
+        return slots;
+    }
+
+    private static bool HasPatch(System.Collections.Generic.IReadOnlyList<HarmonyLib.Patch> entries, Type patch, string method)
+    {
+        if (entries == null) return false;
+        for (int index = 0; index < entries.Count; index++)
+        {
+            System.Reflection.MethodInfo info = entries[index]?.PatchMethod;
+            if (info != null && info.DeclaringType == patch && info.Name == method) return true;
+        }
+        return false;
     }
 
     // 1.19.74 fix: the diagnostic is keyed on the *answer*, and the message is only built when the answer changed.
@@ -946,20 +1233,113 @@ internal static class SupplyTracker
         if (!PlayerBackpackManager.TryGetBackpack(owner, out PlayerBackpack backpack) || backpack?.AmmoStorage == null) { Note("pack-read-missing-backpack", "[MEDICAL TRACE] missing backpack/storage; no remote pack counted"); return false; }
         InventorySlotAmmo charges = backpack.AmmoStorage.ResourcePackAmmo;
         if (charges == null) { Note("pack-read-missing-charges", "[MEDICAL TRACE] missing pack charges; no remote pack counted"); return false; }
-        if (!backpack.TryGetBackpackItem(InventorySlot.ResourcePack, out BackpackItem slot) || slot?.Instance == null) { Note("pack-read-missing-instance", "[MEDICAL TRACE] missing synchronized pack instance; no remote pack counted"); return false; }
-        // The kind is the game's own answer. A pack item that is not `ResourcePackFirstPerson` has no kind this
-        // machine can name (another mod's item), so it proves nothing instead of being counted.
-        ResourcePackFirstPerson pack = slot.Instance.TryCast<ResourcePackFirstPerson>();
-        if (pack == null) { Note("pack-read-unverified-kind", "[MEDICAL TRACE] synchronized item has no verified native pack kind; no remote pack counted"); return false; }
+        if (!backpack.TryGetBackpackItem(InventorySlot.ResourcePack, out BackpackItem slot) || slot == null)
+        {
+            // 1.19.99: the last charge clears the slot while the player's resource-pack charge count stays readable.
+            // The pure ledger accepts only a 1 -> 0 drop on its own identified health pack as that last charge.
+            reading = new ResourcePackReading { Known = true, SlotCleared = true, Uses = charges.BulletsInPack };
+            return true;
+        }
+        var item = slot.Instance;
+        ResourcePackFirstPerson pack = item != null ? item.TryCast<ResourcePackFirstPerson>() : null;
+        List<int> prefabKinds = pack == null ? LoadedPrefabKinds(slot.ItemID) : null;
+        if (!ResourcePackKindResolver.TryResolve(pack != null, pack != null ? (int)pack.m_packType : 0, prefabKinds, out int packType))
+        {
+            if (prefabKinds != null && prefabKinds.Count > 1)
+                Note("pack-read-prefab-conflict", "[MEDICAL TRACE] the loaded prefabs of this item id name more than one native pack kind; no remote pack counted from a conflicting kind.");
+            Note("pack-read-unverified-kind", "[MEDICAL TRACE] synchronized item has no verified native pack kind; no remote pack counted");
+            return false;
+        }
+        if (pack == null)
+            Note("pack-read-prefab-kind", "[MEDICAL TRACE] synchronized pack instance has no first-person component; its kind was resolved from the loaded prefabs of the same item id (m_packType agrees), so its charges can be paired with one receiver.");
         reading = new ResourcePackReading
         {
             Known = true,
-            Item = slot.Instance.Pointer.ToInt64(),
+            Item = item != null ? item.Pointer.ToInt64() : slot.Pointer.ToInt64(),
             ItemId = slot.ItemID,
             Uses = charges.BulletsInPack,
-            PackType = (int)pack.m_packType,
+            PackType = packType,
         };
         return true;
+    }
+
+    // 1.19.99: the same item's loaded prefabs, not a name/path/id table and never instantiated. Both the pickup
+    // and first-person prefab components carry the game's serialized `m_packType`; a conflict resolves to no kind.
+    private static List<int> LoadedPrefabKinds(uint itemId)
+    {
+        var kinds = new List<int>();
+        if (itemId == 0u) return kinds;
+        CollectPrefabKinds(itemId, ItemMode.Pickup, kinds);
+        CollectPrefabKinds(itemId, ItemMode.FirstPerson, kinds);
+        return kinds;
+    }
+
+    private static void CollectPrefabKinds(uint itemId, ItemMode mode, List<int> kinds)
+    {
+        try
+        {
+            if (!ItemSpawnManager.ItemHasMode(itemId, mode)) return;
+            Il2CppSystem.Collections.Generic.List<UnityEngine.GameObject> prefabs = ItemSpawnManager.GetItemPrefabs(itemId, mode);
+            if (prefabs == null) return;
+            for (int index = 0; index < prefabs.Count; index++)
+            {
+                UnityEngine.GameObject prefab = prefabs[index];
+                if (prefab == null) continue;
+                ResourcePackPickup pickup = prefab.GetComponent<ResourcePackPickup>();
+                if (pickup == null) pickup = prefab.GetComponentInChildren<ResourcePackPickup>(includeInactive: true);
+                if (pickup != null) kinds.Add((int)pickup.m_packType);
+                ResourcePackFirstPerson pack = prefab.GetComponent<ResourcePackFirstPerson>();
+                if (pack == null) pack = prefab.GetComponentInChildren<ResourcePackFirstPerson>(includeInactive: true);
+                if (pack != null) kinds.Add((int)pack.m_packType);
+            }
+        }
+        catch (Exception) { }
+    }
+
+    // 1.19.20 network supply evidence. The three production entry points read only cached per-run state; the frame
+    // path does no reflection, and Reset/BeginMedicalRun own the lifecycle of every ledger below. A receiver is
+    // resolved only from the current roster read (`RosterPlayers`), never a remembered player from another level.
+    internal static byte LocalSupplyMask(ulong receiver)
+    {
+        if (receiver == 0UL) return 0;
+        try
+        {
+            bool master = SNet.IsMaster;
+            bool known = RosterPlayer(receiver, out SNet_Player owner);
+            bool inSlot = known && owner.IsInSlot;
+            bool isLocal = known && owner.IsLocal;
+            bool isBot = known && owner.IsBot;
+            byte mask = LocalSupply.Mask(receiver, isLocal, isBot, inSlot, master, AmmoToolProof.HooksComplete);
+            if (known && inSlot && LocalMedical.Complete(receiver, _medicalHooksComplete, master))
+                mask |= LocalSupplyBits.Medical;
+            return mask;
+        }
+        catch (Exception)
+        {
+            LocalSupply.NoteGlobalGap();
+            LocalMedical.NoteGap(0UL);
+            HostNegative.NoteUnattributed();
+            return 0;
+        }
+    }
+
+    internal static long LocalMedicalContribution(ulong receiver)
+    {
+        try { return receiver != 0UL ? LocalMedical.Contribution(receiver) : 0L; }
+        catch (Exception) { LocalMedical.NoteGap(0UL); return 0L; }
+    }
+
+    internal static bool HostCanConfirmNoMedical(ulong receiver)
+    {
+        if (receiver == 0UL) return false;
+        try
+        {
+            bool master = SNet.IsMaster;
+            bool known = RosterPlayer(receiver, out SNet_Player owner);
+            bool inSlot = known && owner.IsInSlot;
+            return HostNegative.CanConfirm(receiver, inSlot, master);
+        }
+        catch (Exception) { HostNegative.NoteUnattributed(); return false; }
     }
 
     private static void Record(SNet_Player giver, SupplyUse use, string kind)

@@ -410,6 +410,12 @@ public static class ImpactBoard
             // 1.19.34: the utilization the score was built from, then this player's own pack use split by the pack
             // it was - `补给效率 / 弹药包 / 工具包 / 血包`, all in the one cell this row has always had.
             case ImpactMetric.SupplyEfficiency:
+                // Supply view 2.0: only a projected clone sets this. It always prints all four fields, even
+                // when every projected count is zero; rows without it keep the released 1.19.99 cell below.
+                if (counters.HasSupplyView)
+                    return Single(CombatStrings.SupplyCellView(
+                        counters.SupplyUses > 0 ? Percent(counters.SupplyEfficiency, 1) : CombatStrings.Placeholder,
+                        counters.DisplaySupplyKnownMask(), counters.ViewAmmoUses, counters.ViewToolUses, counters.ViewMedicalUses));
                 return Single(counters.SupplyUses > 0 || counters.SelfSupplyUses > 0
                         || counters.SelfToolUses > 0 || counters.SelfMedicalUses > 0 || counters.SelfMedicalComplete
                         || counters.HostMedicalObservedLowerBound > 0

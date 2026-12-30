@@ -360,7 +360,7 @@ internal static class MedicalCoverageScenarios
         string root = SourceRoot();
         if (root == null) return;
         string tracker = Code(File.ReadAllText(Path.Combine(root, "SupplyTracker.cs")));
-        string panel = Code(File.ReadAllText(Path.Combine(root, "PanelBehaviour.cs")));
+        string runtime = Code(File.ReadAllText(Path.GetFullPath(Path.Combine(root, "..", "core", "HawCore", "Modules", "CombatSharing", "CombatSharingRuntime.cs"))));
         string counters = Code(File.ReadAllText(Path.Combine(root, "ImpactMetrics.cs")));
         string coverage = Code(File.ReadAllText(Path.Combine(root, "MedicalCoverage.cs")));
         string combat = Code(File.ReadAllText(Path.Combine(root, "CombatTracker.cs")));
@@ -382,8 +382,10 @@ internal static class MedicalCoverageScenarios
 
         check(tracker.Contains("private static readonly MedicalRunAnchor Anchor = new MedicalRunAnchor();"),
             "the tracker holds one anchor per run");
-        check(tracker.Contains("internal static void BeginMedicalRun(bool isMaster, bool fromGenerating) => Anchor.Begin(isMaster, fromGenerating);"),
-            "the run's edge is handed in from the tracker's own reset");
+        check(tracker.Contains("internal static void BeginMedicalRun(bool isMaster, bool fromGenerating)")
+              && tracker.Contains("Anchor.Begin(isMaster, fromGenerating);")
+              && tracker.Contains("VerifyAmmoToolHooks();"),
+            "the run's edge starts the anchor and is the one low-frequency place the ammo/tool hook proof is verified");
         check(combat.Contains("SupplyTracker.BeginMedicalRun(SNet.IsMaster, state == eGameStateName.Generating);"),
             "and that edge reads `Generating` the way `Spawns.Begin` does, so a mod loaded mid-run is never anchored to the run");
         check(tracker.Contains("Anchor.NoteFrame(master);") && tracker.Contains("ReadRosterEvidence();"),
@@ -422,10 +424,10 @@ internal static class MedicalCoverageScenarios
 
         check(tracker.Contains("bool covered = MedicalCoverage.Complete(facts);") && tracker.Contains("player?.Impact?.SetMedicalCoverage(covered);"),
             "the production refresh asks the pure rule and writes its answer onto every row this machine holds");
-        int refresh = panel.IndexOf("SupplyTracker.RefreshMedicalCoverage();", StringComparison.Ordinal);
-        check(refresh >= 0 && refresh < panel.IndexOf("CombatTracker.ObserveState(state);", StringComparison.Ordinal),
-            "the panel calls it before `ObserveState` snapshots the settlement rows, so the page and the HUD read one answer");
-        check(refresh >= 0 && refresh == panel.LastIndexOf("SupplyTracker.RefreshMedicalCoverage();", StringComparison.Ordinal),
+        int refresh = runtime.IndexOf("SupplyTracker.RefreshMedicalCoverage();", StringComparison.Ordinal);
+        check(refresh >= 0 && refresh < runtime.IndexOf("CombatTracker.ObserveState(state);", StringComparison.Ordinal),
+            "the sharing runtime calls it before `ObserveState` snapshots the settlement rows, so the page and the HUD read one answer");
+        check(refresh >= 0 && refresh == runtime.LastIndexOf("SupplyTracker.RefreshMedicalCoverage();", StringComparison.Ordinal),
             "once per frame, like the remote ledger's own flush beside it");
         check(counters.Contains("public void SetMedicalCoverage(bool covered) { SelfMedicalComplete = covered; SelfMedicalKnown = SelfMedicalCredited || covered; }"),
             "the answer is the sticky credit or this frame's coverage, so a credited row is never withdrawn by a refresh");

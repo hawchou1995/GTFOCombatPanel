@@ -54,6 +54,16 @@ internal static class CombatTracker
     // are in `OptionalDamageEvents.cs`, beside the local-outgoing rule it serves.
     private static readonly EnemyHealthBudget Budget = new EnemyHealthBudget();
     internal static double DamageCredit(Dam_EnemyDamageBase enemy, ulong owner) => EnemyCredits.Read(enemy.Pointer, owner);
+    internal static bool TryGetConfirmedDamage(IntPtr enemy, ulong owner, out double damage) => EnemyCredits.TryRead(enemy, owner, out damage);
+    internal static long EnemyLifeToken(IntPtr enemy) => EnemyCredits.Life(enemy);
+    // 有效玩家对敌实际扣血的唯一入账口：EnemyCredits 记录已去重/已确认扣血，并向共享层提交稳定事件（含 EWC 残差）。
+    internal static void CreditEnemy(IntPtr enemy, CombatPlayer player, double amount)
+    {
+        if (enemy == IntPtr.Zero || player == null || !(amount > 0) || !double.IsFinite(amount)) return;
+        EnemyCredits.Add(enemy, player.Lookup, amount);
+        long token = EnemyCredits.Life(enemy);
+        if (token > 0) global::HawCore.CombatContributions.Publish(player.Lookup, enemy, amount, token);
+    }
     private static bool _inResults;
     internal static List<CombatPlayer> SettlementView()
         => ResultRows.Update(CombatSync.DisplayRows(), CombatSync.Generation);
@@ -466,7 +476,7 @@ internal static class CombatTracker
         if (amount > 0)
         {
             sample.Player.RecordDamage(sample.Weapon, amount, false);
-            EnemyCredits.Add(target.Pointer, sample.Player.Lookup, amount);
+            CreditEnemy(target.Pointer, sample.Player, amount);
             if (scout) sample.Player.Impact.AddScoutDamage(amount, false);
         }
         CompleteDamage(target, sample, null);
@@ -566,7 +576,7 @@ internal static class CombatTracker
         if (float.IsFinite(loss) && loss > 0)
         {
             sample.Player.RecordDamage(sample.Weapon, loss, victim != null);
-            if (enemy != null) EnemyCredits.Add(enemy.Pointer, sample.Player.Lookup, loss);
+            if (enemy != null) CreditEnemy(enemy.Pointer, sample.Player, loss);
             // The Scout row reports the damage that went into Scouts as its third field, so a blow
             // measured here is the same blow that row carries. Only a Scout's own health pool feeds it;
             // every other enemy leaves the figure alone, which is why a squad that killed no Scout shows
@@ -793,7 +803,7 @@ internal static class CombatTracker
                 HostKills.Hint(enemy.Pointer, mineOwner, HostKillBridge.CauseExplosion, HostKillBridge.SleepUnknown);
             RememberAttacker(enemy, attackerLookup, DamageKind.Explosion);
             player.RecordDamage(weapon, loss, victim != null);
-            if (enemy != null) EnemyCredits.Add(enemy.Pointer, player.Lookup, loss);
+            if (enemy != null) CreditEnemy(enemy.Pointer, player, loss);
             // An explosion that went into a Scout is the same blow the Scout row reports, so it feeds that
             // figure too - the blast of a mine and the shot of a rifle are the same kind of evidence.
             if (enemy != null && enemy.Owner != null && enemy.Owner.IsScout)
@@ -866,7 +876,7 @@ internal static class CombatTracker
             => AwardKill(IntPtr.Zero, killerLookup, maxHealth, isScout,
                 HostKillBridge.PanelCause(cause), HostKillBridge.PanelSleeping(sleeping), true),
         message => Plugin.Logger?.LogInfo(message),
-        HawCoreLink.DiscoverConsumer);
+        CombatSharingBridge.DiscoverConsumer);
     private static readonly PendingSpawns PendingEnemySpawns = new PendingSpawns();
     // The frame each enemy last had an attack broken in, so the push and the damage it comes with
     // reported inside one frame still count as the one interrupt they are.
@@ -1128,7 +1138,7 @@ internal static class CombatTracker
     }
 
     // Everything one damage pointer holds for one occupant. Cleared only on that pointer's own spawn edge.
-    private static void ResetDamageInstance(IntPtr pointer)
+    internal static void ResetDamageInstance(IntPtr pointer)
     {
         Deaths.Spawn(pointer); EnemyCredits.Spawn(pointer); Budget.Spawn(pointer); LastAttacker.Remove(pointer); LastDamageKind.Remove(pointer); InterruptedFrame.Remove(pointer);
     }

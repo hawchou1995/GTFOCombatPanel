@@ -173,6 +173,49 @@ public sealed class ImpactCounters
     // It is the half of the answer above that a coverage refresh may never withdraw: a pack that was really proven and
     // written stays known whatever the run's coverage later turns out to be.
     public bool SelfMedicalCredited;
+    // Supply view 2.0 (display/archive only): three independently confirmed pack counts projected onto
+    // a clone, never raw counters and never sent over the wire. HasSupplyView=false keeps every released
+    // 1.19.99 path; when true the four-field supply cell reads View* with the per-kind known mask
+    // (bit 1 ammo, bit 2 tool, bit 4 medical: set = full-run evidence, so a zero is a confirmed zero).
+    public bool HasSupplyView;
+    public byte SupplyKnownMask;
+    public long ViewAmmoUses, ViewToolUses, ViewMedicalUses;
+    // Display-only and local: a known bit that was true and was explicitly withdrawn (or invalidated by a
+    // host/roster change or a retained stale high-water) never turns into a derived zero. Never on the wire.
+    public byte SupplyWithdrawnMask;
+    public void SetSupplyView(byte known, long ammo, long tool, long medical)
+        => SetSupplyView(known, ammo, tool, medical, 0);
+    public void SetSupplyView(byte known, long ammo, long tool, long medical, byte withdrawn)
+    {
+        HasSupplyView = true;
+        SupplyKnownMask = (byte)(known & 7);
+        SupplyWithdrawnMask = (byte)(withdrawn & 7);
+        ViewAmmoUses = ammo > 0 ? ammo : 0;
+        ViewToolUses = tool > 0 ? tool : 0;
+        ViewMedicalUses = medical > 0 ? medical : 0;
+    }
+    public void ClearSupplyView()
+    {
+        HasSupplyView = false;
+        SupplyKnownMask = 0;
+        SupplyWithdrawnMask = 0;
+        ViewAmmoUses = ViewToolUses = ViewMedicalUses = 0;
+    }
+    // Display-only projection of the medical zero: when the actual mask already confirms ammo and tool,
+    // the recorded split is complete, positive and self-consistent, and the displayed view reproduces the
+    // recorded snapshot exactly, a recorded medical 0 displays as 0. It never upgrades `SupplyKnownMask`,
+    // `SelfMedicalComplete`, any other kind bit, or a withdrawn/stale/conflicting/missing split.
+    public byte DisplaySupplyKnownMask()
+    {
+        byte known = (byte)(SupplyKnownMask & 7);
+        if (!HasSupplyView || (known & 3) != 3 || (known & 4) != 0 || (SupplyWithdrawnMask & 4) != 0) return known;
+        if (!SelfSupplyKindsKnown) return known;
+        long total = SelfSupplyUses, ammo = SelfAmmoUses, tool = SelfToolUses, medical = SelfMedicalUses;
+        if (total <= 0 || ammo < 0 || tool < 0 || medical != 0) return known;
+        if (ammo > total || tool > total - ammo || medical != total - ammo - tool) return known;
+        if (ViewAmmoUses != ammo || ViewToolUses != tool || ViewMedicalUses != medical) return known;
+        return (byte)(known | 4);
+    }
     // Lifetime actually lost this expedition. Healing does not offset it and a max-health change is not a
     // loss, so this figure only ever grows.
     public double HealthLost;
@@ -360,6 +403,14 @@ public sealed class ImpactCounters
     // mid-run, the host migrates, a give no bracket of this machine claimed appears - puts the `?` back on every row
     // this machine did not credit itself, instead of keeping a proof that no longer holds.
     public void SetMedicalCoverage(bool covered) { SelfMedicalComplete = covered; SelfMedicalKnown = SelfMedicalCredited || covered; }
+    // Independent all-zero split proof: whole-run coverage plus an intact local ammo/tool capture path can
+    // confirm (or withdraw) the three-kind split only on a row with no pack of any kind. A positive or unknown
+    // split is never rewritten here; Reset and CopyFrom already carry SelfSupplyKindsKnown.
+    public void SetZeroSupplyKindsCoverage(bool covered)
+    {
+        if (SelfSupplyUses != 0 || SelfAmmoUses != 0 || SelfToolUses != 0 || SelfMedicalUses != 0) return;
+        SelfSupplyKindsKnown = covered;
+    }
     // 1.19.35 (review fix): the released one-bit form (`true` = ammo, `false` = "not ammo") is gone. It could only ever
     // credit a tool pack for `false`, while the medical path used `false` as well, so a medical pack was counted as a
     // tool pack. A kind is named at the call site now; nothing here has to guess which pack a bit meant.
@@ -411,6 +462,7 @@ public sealed class ImpactCounters
         SelfMedicalComplete = false;
         HostMedicalObservedLowerBound = 0;
         SelfMedicalCredited = false;
+        ClearSupplyView();
         HealthLost = 0;
         ScoutDamage = 0; ScoutDamageObserved = ScoutDamageEstimated = false;
     }
@@ -439,6 +491,10 @@ public sealed class ImpactCounters
         SelfMedicalComplete = other.SelfMedicalComplete;
         HostMedicalObservedLowerBound = other.HostMedicalObservedLowerBound;
         SelfMedicalCredited = other.SelfMedicalCredited;
+        HasSupplyView = other.HasSupplyView;
+        SupplyKnownMask = other.SupplyKnownMask;
+        SupplyWithdrawnMask = other.SupplyWithdrawnMask;
+        ViewAmmoUses = other.ViewAmmoUses; ViewToolUses = other.ViewToolUses; ViewMedicalUses = other.ViewMedicalUses;
         ScoutDamage = other.ScoutDamage; ScoutDamageObserved = other.ScoutDamageObserved; ScoutDamageEstimated = other.ScoutDamageEstimated;
     }
 

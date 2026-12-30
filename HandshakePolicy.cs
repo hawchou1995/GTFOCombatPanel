@@ -304,6 +304,17 @@ public sealed class HandshakePolicy
     }
 
     // The newest counter this machine ever accepted *figures* at, or 0 when it never took any from that sender.
+    // Read-only view of the note for a caller that needs to know in which local run a figure was taken.
+    internal bool TryNote(ulong lookup, out uint highest, out uint epoch)
+    {
+        if (TryLedger(lookup, out Ledger seen) && seen.Highest != 0U)
+        {
+            highest = seen.Highest; epoch = seen.Epoch;
+            return true;
+        }
+        highest = 0U; epoch = 0U;
+        return false;
+    }
     public uint HighestOf(ulong lookup) => TryLedger(lookup, out Ledger seen) ? seen.Highest : 0u;
     // 1.19.82: a client that re-enters the *same* expedition keeps its host and the rows that host already sent, but this
     // machine's own run counter has moved on by one. The note the host earned in the run just left is the immediate

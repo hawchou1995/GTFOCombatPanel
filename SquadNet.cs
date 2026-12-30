@@ -66,6 +66,9 @@ internal static class SquadNet
     // 1.19.80: one player's own penetration pair, stated by the machine that owns that row. A peer that does not know the
     // kind never fires it, and no packet this build already reads is affected.
     internal static Action<ulong, uint, PenetrationReport> OnPenetrationReport;
+    // 1.20: one player's small supply evidence report, stated by its machine (or the host's aggregate / the applier's
+    // medical contribution). A peer that does not know kind 7 never fires it; nothing already read is affected.
+    internal static Action<ulong, uint, SupplyEvidence> OnSupplyEvidence;
 
     // 1.19.80: the run this machine is in, read once when the channel hands a packet over and once when the main thread
     // drains it (`SquadExchange.Generation`). A packet accepted in one run must not be delivered in the next one, and the
@@ -95,6 +98,8 @@ internal static class SquadNet
         public ScanRoundEstimate ScanEstimate;
         // 1.19.80: set for `PenetrationReport` only.
         public PenetrationReport Penetration;
+        // 1.20: set for `SupplyEvidence` only.
+        public SupplyEvidence Evidence;
         // 1.19.80: the run this machine was in when the channel accepted the packet.
         public uint Epoch;
         public bool ViaApi;
@@ -351,7 +356,7 @@ internal static class SquadNet
         // A payload with no complete header of ours is parsed as it stands, so it stays `Malformed` - counted
         // and reported - instead of being silently ignored or guessed at.
         SquadPacket packet = SquadPackets.Parse(payload, framed > 0 ? framed : available);
-        if (!packet.IsOurs) return HawCoreLink.ConsumeActiveFrame(payload, available);
+        if (!packet.IsOurs) return ConsumeForeignFrame(payload, available);
         Enqueue(packet, sender, true, epoch);
         return true;
     }
@@ -399,6 +404,17 @@ internal static class SquadNet
     {
         if (target == null) return;
         Send(SquadPacketKind.PenetrationReport, SquadPackets.PenetrationReportPacket(report, generation, SyncProtocol.Version), target);
+    }
+    // 1.20: one small supply evidence report beside the rows. The rows, their kinds, receipts, groupings and pairs are
+    // untouched; a peer that does not know kind 7 consumes it. Fail closed: unusable evidence or a generation different
+    // from SenderRun builds nothing, and everything that does build goes through the existing `Send` gate (proved
+    // handshake or allowlisted peer; the bounded probe pays for greetings only) with the current protocol version.
+    internal static void SendSupplyEvidence(SNet_Player target, in SupplyEvidence evidence, uint generation)
+    {
+        if (target == null) return;
+        byte[] packet = SquadPackets.SupplyEvidencePacket(evidence, generation, SyncProtocol.Version);
+        if (packet == null) return;
+        Send(SquadPacketKind.SupplyEvidence, packet, target);
     }
 
     // The packet's own kind travels with it, because the gate below answers per kind: the bounded probe pays for a
@@ -516,6 +532,27 @@ internal static class SquadNet
     // out of the game's hands. Anything that fails to parse for any other reason - including an exception
     // thrown while the array is being read - is left exactly as the game handed it over, because a packet
     // this mod is not sure about must never be swallowed on somebody else's behalf.
+    // 非 v8 帧到达本接收前缀时：HawCore 命名空间 JSON 帧由 HawCore 吞掉，HAWC/游戏帧交回核心传输层
+    // （SnetTransport.ReceivePatch）或游戏本身。返回 true 表示已吞掉，false 表示未吞掉。保持无 Unity/核心类型依赖，
+    // 便于面板与核心同一份源码在无头测试里直接编译。
+    private static bool ConsumeForeignFrame(byte[] buffer, int length)
+    {
+        if (buffer == null || length < 1 || buffer.Length < length) return false;
+        int start = 0;
+        while (start < length && (buffer[start] == (byte)' ' || buffer[start] == (byte)'\t' || buffer[start] == (byte)'\r' || buffer[start] == (byte)'\n')) start++;
+        if (start >= length || buffer[start] != (byte)'{') return false;
+        try
+        {
+            var json = new byte[length - start];
+            Buffer.BlockCopy(buffer, start, json, 0, json.Length);
+            using var document = System.Text.Json.JsonDocument.Parse(json);
+            if (document.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object) return false;
+            if (!document.RootElement.TryGetProperty("haw", out var haw) || haw.ValueKind != System.Text.Json.JsonValueKind.Number) return false;
+            return document.RootElement.TryGetProperty("ns", out var ns) && ns.ValueKind == System.Text.Json.JsonValueKind.String;
+        }
+        catch { return false; }
+    }
+
     internal static bool TryAccept(Il2CppStructArray<byte> bytes, uint size, ulong sender)
     {
         bool claimed = false;
@@ -530,7 +567,7 @@ internal static class SquadNet
             // may be larger, so every bound is taken from the size and never from buffer.Length.
             int declared = size > int.MaxValue ? int.MaxValue : (int)size;
             SquadPacket packet = SquadPackets.Parse(buffer, declared);
-            if (!packet.IsOurs) return HawCoreLink.ConsumeActiveFrame(buffer, declared);
+            if (!packet.IsOurs) return ConsumeForeignFrame(buffer, declared);
             // Ours, so it is consumed here whatever happens next: handing a half-read packet to the game
             // would make it look for a replicator that does not exist.
             claimed = true;
@@ -565,7 +602,7 @@ internal static class SquadNet
         // 1.19.77: and so does a medical receipt.
         if (sender != 0UL && (packet.Kind == SquadPacketKind.Hello || packet.Kind == SquadPacketKind.Snapshot
             || packet.Kind == SquadPacketKind.SupplyKinds || packet.Kind == SquadPacketKind.MedicalReceipt
-            || packet.Kind == SquadPacketKind.ScanRoundEstimate
+            || packet.Kind == SquadPacketKind.ScanRoundEstimate || packet.Kind == SquadPacketKind.SupplyEvidence
             || packet.Kind == SquadPacketKind.PenetrationReport))
             Route[sender] = new RouteEntry(viaApi, Seconds);
         // Bounded, and bounded by dropping the oldest: the counter is raised once and lowered once per drop,
@@ -587,7 +624,7 @@ internal static class SquadNet
             // and snapshot packets intentionally carry no sender field (Parse leaves it zero).
             Kind = packet.Kind, Sender = sender, HelloOwner = packet.Sender, Generation = packet.Generation,
             Version = packet.Version, Snapshot = packet.Snapshot, Kinds = packet.Kinds, Receipt = packet.Receipt,
-            ScanEstimate = packet.ScanEstimate, Penetration = packet.Penetration, Epoch = epoch, ViaApi = viaApi
+            ScanEstimate = packet.ScanEstimate, Penetration = packet.Penetration, Evidence = packet.Evidence, Epoch = epoch, ViaApi = viaApi
         });
     }
 
@@ -631,6 +668,11 @@ internal static class SquadNet
                     // whose pair was never sent keeps whatever its own machine measured and prints the dash otherwise.
                     case SquadPacketKind.PenetrationReport:
                         OnPenetrationReport?.Invoke(queued.Sender, queued.Generation, queued.Penetration);
+                        break;
+                    // 1.20: one player's supply evidence report beside the rows. A peer that does not know the kind never
+                    // fires it, and no row, pack kind, receipt, grouping or pair is touched by it.
+                    case SquadPacketKind.SupplyEvidence:
+                        OnSupplyEvidence?.Invoke(queued.Sender, queued.Generation, queued.Evidence);
                         break;
                     case SquadPacketKind.VersionMismatch:
                         OnProtocolMismatch?.Invoke(queued.Sender, queued.Version);

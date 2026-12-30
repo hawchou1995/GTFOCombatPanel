@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq.Expressions;
 using System.Reflection;
+using System.Threading;
 
 namespace HawChow.GTFOCombatPanel;
 
@@ -247,14 +248,29 @@ internal sealed class EnemyHealthBudget
 internal sealed class DamageCreditLedger
 {
     private readonly Dictionary<IntPtr, Dictionary<ulong, double>> _credit = new();
+    private readonly Dictionary<IntPtr, long> _life = new();
+    private static long _nextLife;
     internal double Read(IntPtr enemy, ulong owner)
         => _credit.TryGetValue(enemy, out var row) && row.TryGetValue(owner, out double amount) ? amount : 0;
+    // 仅已观测（本次生命有入账）且该玩家确有 >0 有效扣血时回答 true；无证据 false，不把空记录说成 0。
+    internal bool TryRead(IntPtr enemy, ulong owner, out double amount)
+    {
+        amount = 0;
+        if (enemy == IntPtr.Zero || owner == 0 || !_life.ContainsKey(enemy)) return false;
+        if (!_credit.TryGetValue(enemy, out var row) || !row.TryGetValue(owner, out double found)) return false;
+        if (!double.IsFinite(found) || !(found > 0)) return false;
+        amount = found;
+        return true;
+    }
+    // 本次生命令牌：跨局单调递增，Spawn/Clear 失效；未观察返回 0。
+    internal long Life(IntPtr enemy) => enemy != IntPtr.Zero && _life.TryGetValue(enemy, out long token) ? token : 0;
     internal void Add(IntPtr enemy, ulong owner, double amount)
     {
         if (enemy == IntPtr.Zero || owner == 0 || !double.IsFinite(amount) || amount <= 0) return;
+        if (!_life.ContainsKey(enemy)) _life[enemy] = Interlocked.Increment(ref _nextLife);
         if (!_credit.TryGetValue(enemy, out var row)) _credit[enemy] = row = new Dictionary<ulong, double>();
         row[owner] = Math.Min(double.MaxValue, Read(enemy, owner) + amount);
     }
-    internal void Spawn(IntPtr enemy) => _credit.Remove(enemy);
-    internal void Clear() => _credit.Clear();
+    internal void Spawn(IntPtr enemy) { _credit.Remove(enemy); _life.Remove(enemy); }
+    internal void Clear() { _credit.Clear(); _life.Clear(); }
 }

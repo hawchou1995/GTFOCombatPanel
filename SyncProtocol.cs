@@ -220,6 +220,10 @@ public static class SyncProtocol
     // that knows kinds 1-5 and not this one reads the header, answers `Unknown` and consumes it, so no existing packet
     // changes shape, meaning or version.
     public const ushort KindPenetrationReport = 6;
+    // 1.20 (supply evidence): one small self-checking report beside the rows (see `SupplyEvidence`). The sender is the
+    // transport sender, never a payload field. Kind 7 changes no existing packet: a peer that knows kinds 1..6 reads
+    // the header, answers `Unknown` and consumes it, so Version stays 8 and kinds 1..6 keep their length and meaning.
+    public const ushort KindSupplyEvidence = 7;
     // The snapshot is all primitives, so it goes on the wire as the bytes it already is. Its size is
     // asserted in the smoke suite, and every packet carries that size as a length, so a build that added
     // a member can never be read as though it had not.
@@ -415,6 +419,68 @@ public static class SyncProtocol
         report = MemoryMarshal.Read<PenetrationReport>(buffer.AsSpan(offset, PenetrationReportSize));
         return report.IsUsable;
     }
+    // ---------------------------------------------------------------- 1.20: supply evidence (kind 7)
+
+    // One independent self-checking report beside the rows (see `SupplyEvidence`). Its own kind and length keep the v8
+    // snapshot and kinds 1..6 byte-for-byte untouched: a peer that does not know kind 7 consumes it as `Unknown`.
+    public static int SupplyEvidenceSize => Marshal.SizeOf<SupplyEvidence>();
+
+    // Fixed 34-byte body written at explicit little-endian offsets so no struct alignment padding can reach the wire:
+    // Owner@0, SenderRun@8, RecipientRun@12, Revision@16, Ammo@20, Tool@24, Medical@28, Known@32, Flags@33.
+    public static byte[] EncodeSupplyEvidence(in SupplyEvidence evidence)
+    {
+        var bytes = new byte[SupplyEvidenceSize];
+        WriteEvidenceU64(bytes, 0, evidence.Owner);
+        WriteEvidenceU32(bytes, 8, evidence.SenderRun);
+        WriteEvidenceU32(bytes, 12, evidence.RecipientRun);
+        WriteEvidenceU32(bytes, 16, evidence.Revision);
+        WriteEvidenceU32(bytes, 20, evidence.Ammo);
+        WriteEvidenceU32(bytes, 24, evidence.Tool);
+        WriteEvidenceU32(bytes, 28, evidence.Medical);
+        bytes[32] = evidence.Known;
+        bytes[33] = evidence.Flags;
+        return bytes;
+    }
+
+    // Exact length, and the block has to be usable before it is handed on: a body that decodes into evidence this build
+    // would refuse is a build that disagrees with itself, not a measurement to print.
+    public static bool DecodeSupplyEvidence(byte[] buffer, int offset, int count, out SupplyEvidence evidence)
+    {
+        evidence = default;
+        if (buffer == null || count != SupplyEvidenceSize || offset < 0 || buffer.Length - offset < SupplyEvidenceSize) return false;
+        evidence = new SupplyEvidence
+        {
+            Owner = ReadEvidenceU64(buffer, offset),
+            SenderRun = ReadEvidenceU32(buffer, offset + 8),
+            RecipientRun = ReadEvidenceU32(buffer, offset + 12),
+            Revision = ReadEvidenceU32(buffer, offset + 16),
+            Ammo = ReadEvidenceU32(buffer, offset + 20),
+            Tool = ReadEvidenceU32(buffer, offset + 24),
+            Medical = ReadEvidenceU32(buffer, offset + 28),
+            Known = buffer[offset + 32],
+            Flags = buffer[offset + 33],
+        };
+        if (!evidence.IsUsable) { evidence = default; return false; }
+        return true;
+    }
+
+    private static void WriteEvidenceU32(byte[] buffer, int at, uint value)
+    {
+        buffer[at] = (byte)value; buffer[at + 1] = (byte)(value >> 8);
+        buffer[at + 2] = (byte)(value >> 16); buffer[at + 3] = (byte)(value >> 24);
+    }
+
+    private static void WriteEvidenceU64(byte[] buffer, int at, ulong value)
+    {
+        WriteEvidenceU32(buffer, at, (uint)value);
+        WriteEvidenceU32(buffer, at + 4, (uint)(value >> 32));
+    }
+
+    private static uint ReadEvidenceU32(byte[] buffer, int at)
+        => (uint)buffer[at] | (uint)buffer[at + 1] << 8 | (uint)buffer[at + 2] << 16 | (uint)buffer[at + 3] << 24;
+
+    private static ulong ReadEvidenceU64(byte[] buffer, int at)
+        => (ulong)ReadEvidenceU32(buffer, at) | (ulong)ReadEvidenceU32(buffer, at + 4) << 32;
 
     // ---------------------------------------------------------------- names
 
@@ -1158,4 +1224,396 @@ public static class SyncProtocol
 
     private static uint Clamp(long value) => value <= 0 ? 0u : value >= uint.MaxValue ? uint.MaxValue : (uint)value;
     private static float PositiveFinite(float value) => float.IsFinite(value) && value > 0 ? value : 0f;
+}
+
+// Supply evidence (CMPL v8, kind 7): one independent small packet beside the rows, so no v8 snapshot or old kind 1..6
+// changes shape or meaning. Explicit Pack=1 layout: Owner(8) SenderRun(4) RecipientRun(4) Revision(4) Ammo(4) Tool(4)
+// Medical(4) Known(1) Flags(1) = 34 fixed bytes, no alignment padding. The wire body is written and read field by field
+// at these offsets (SyncProtocol.EncodeSupplyEvidence/DecodeSupplyEvidence), so padding bytes can never be sent.
+//
+//   Known low 3 bits: 1 ammo / 2 tool / 4 medical are complete-known (zero included); an unset bit leaves its count as
+//   a trusted positive lower bound. Known=0 with every count zero is the explicit withdrawal of an earlier claim.
+//   Flags=0 self report, 1 host aggregate, 2 applier's cumulative medical contribution for this run to the beneficiary
+//   named by Owner (positive, explicit zero, or a positive lower bound; Ammo/Tool must be 0, Known only 0 or 4). The
+//   sender is the transport's real sender and is never self-declared in the payload.
+//
+// Bounds: Owner nonzero, SenderRun/RecipientRun/Revision nonzero, Known only low three bits, Flags 0..2, and each count
+// at most MaxCount (4096, the same ceiling MedicalReceipt.MaxCount uses for one run's packs). Revision is the
+// sender's own monotonic version, so its only bound is uint and zero is refused.
+[StructLayout(LayoutKind.Sequential, Pack = 1)]
+public struct SupplyEvidence
+{
+    public ulong Owner;
+    public uint SenderRun, RecipientRun, Revision, Ammo, Tool, Medical;
+    public byte Known;
+    public byte Flags;
+
+    public const uint MaxCount = 4096;
+    public const int KnownAmmo = 1, KnownTool = 2, KnownMedical = 4;
+    public const int FlagSelf = 0, FlagHostAggregate = 1, FlagMedicalContribution = 2;
+
+    public bool IsUsable
+    {
+        get
+        {
+            if (Owner == 0UL || SenderRun == 0U || RecipientRun == 0U || Revision == 0U) return false;
+            if ((Known & ~(KnownAmmo | KnownTool | KnownMedical)) != 0) return false;
+            if (Ammo > MaxCount || Tool > MaxCount || Medical > MaxCount) return false;
+            switch (Flags)
+            {
+                case FlagSelf:
+                case FlagHostAggregate:
+                    // Known bits only promise whole-run completeness. A zero bit with a positive count is a trusted
+                    // lower bound and travels; confirmed zeros and the all-zero withdrawal travel too.
+                    return true;
+                case FlagMedicalContribution:
+                    // The applier names only the beneficiary. Known=0 is the explicit zero or a positive lower
+                    // bound; Known=4 claims whole-run coverage. No other mask travels.
+                    if (Ammo != 0U || Tool != 0U) return false;
+                    return Known == 0 || Known == KnownMedical;
+                default:
+                    return false;
+            }
+        }
+    }
+}
+
+// 1.19.100 (Supply-20): per-player supply evidence ledger.
+//
+// Every machine keeps what it was told about each squad member's whole-run pack consumption (ammo, tool,
+// medical). Reports arrive through the outer SquadExchange layer, which has already verified the sender's
+// identity (roster member, self / host role, sender and recipient generation, packet pacing) and has gated
+// the v8 kind7 block with `IsUsable`. This ledger owns the rest:
+//
+//   * isolation   one chain per (sender, flags, owner). Flags 0 is the owner's own self report, Flags 1 is the
+//                 current host's summary about that owner, Flags 2 is a giver's machine-cumulative medical
+//                 count applied to that owner. Only the owner may send Flags 0; only the host's Flags 1 is
+//                 read by the projection, and the host never feeds its own Flags 1 back in.
+//   * ordering    inside the current generation (the outer layer clears or forgets on a new run / lost
+//                 handshake / role or roster replacement) a chain accepts only a strictly larger Revision.
+//                 A non-withdrawal packet whose counts are smaller than the chain's high-water is a
+//                 suspicious regression and is refused. A Known=0 packet is a withdrawal: it clears that
+//                 chain's confirmation bits without pulling the positive high-water back to zero.
+//   * merge       every positive witness of a category (local measurement, beneficiary self report, host summary)
+//                 is the same cumulative figure seen from different places: max, never sum. Medical giver chains
+//                 (Flags 2) are one cumulative count per source (max inside the source) and different sources add
+//                 up; that sum is then maxed against the witnesses, so overlapping counts never double.
+//   * exactness   Result.Known bit 1/2/4 says the returned count is the complete whole-run figure including
+//                 zero. A category is exact when a witness that claims whole-run known (Known bit set of the
+//                 owner self report / host summary / local baseline) states the winning value, or - for
+//                 medical - every verified human source has a covering Flags 2 report (the local machine's
+//                 own contribution included) and no witness is higher, or the host itself proves zero. A
+//                 zero without one of those proofs is returned with its bit clear: the caller prints '?'.
+//
+// Nothing here binds a game type or reads a game object; the whole rule is plain arrays and runs headless.
+internal sealed class SupplyEvidenceLedger
+{
+    public const byte KnownAmmo = 1, KnownTool = 2, KnownMedical = 4, KnownAll = 7;
+    public const byte FlagSelfReport = 0, FlagHostSummary = 1, FlagMedicalGiver = 2;
+
+    // Same ceiling as `MedicalReceipt.MaxCount`: a bound on what one peer packet may cost, not a protocol limit.
+    public const uint MaxCount = 4096;
+
+    // 4 senders * 4 owners * 3 wire flags, plus slack.
+    public const int MaxChains = 80;
+
+    // One kind7 report, minus the generation fields the outer layer already compared.
+    public struct Report
+    {
+        public ulong Owner;
+        public uint Revision, Ammo, Tool, Medical;
+        public byte Known, Flags;
+    }
+
+    // What this machine already knows about one owner row, handed in every time the row is projected.
+    public struct Query
+    {
+        public ulong Owner;             // whose consumed packs to resolve
+        public ulong Local;             // this machine's player lookup
+        public ulong Host;              // lookup of the current host (sender of Flags 1); 0 when unknown
+        public bool IsHost;             // this machine is the current host
+        public bool Complete;           // verified roster held for the whole run: no mid-run join, no roster change
+        public ulong[] Members;         // verified human members (host + all humans, no bots); null on the solo path
+        public uint LocalAmmo, LocalTool, LocalMedical;   // this machine's own measured lower bound for Owner
+        public byte LocalKnown;         // bits this machine itself confirms whole-run (incl. zero)
+        public uint LocalGiverMedical;  // cumulative medical packs this machine applied to Owner
+        public bool LocalGiverCovered;  // this machine's own contribution count is whole-run confirmed
+        public bool HostCanConfirmNoMedical; // host only: host's independent proof that Owner received zero
+    }
+
+    public struct Result
+    {
+        public uint Ammo, Tool, Medical;
+        public byte Known;              // bit1/2/4: the count is the exact whole-run figure; clear with 0 means unknown
+        public byte Withdrawn;          // display-only: known bits that were true and were explicitly withdrawn
+    }
+
+    private struct Chain
+    {
+        public ulong Sender, Owner;
+        public byte Flags, Known;
+        public uint Revision, Ammo, Tool, Medical;
+    }
+
+    // One latch per owner (at most four seats; slack for replaced lookups): a known bit that was true and
+    // was then cleared (explicit withdrawal, forgotten chain, host/roster taint) never becomes a derived zero.
+    private const int MaxWithdrawnOwners = 16;
+    private readonly Chain[] _chains = new Chain[MaxChains];
+    private readonly ulong[] _withdrawnOwner = new ulong[MaxWithdrawnOwners];
+    private readonly byte[] _withdrawnMask = new byte[MaxWithdrawnOwners];
+    private int _count;
+
+    public int ChainCount => _count;
+
+    private void LatchWithdrawn(ulong owner, byte bits)
+    {
+        bits &= KnownAll;
+        if (owner == 0UL || bits == 0) return;
+        int free = -1;
+        for (int i = 0; i < MaxWithdrawnOwners; i++)
+        {
+            if (_withdrawnOwner[i] == owner) { _withdrawnMask[i] |= bits; return; }
+            if (free < 0 && _withdrawnOwner[i] == 0UL) free = i;
+        }
+        if (free < 0) free = 0;
+        _withdrawnOwner[free] = owner;
+        _withdrawnMask[free] = bits;
+    }
+
+    private byte WithdrawnOf(ulong owner)
+    {
+        if (owner == 0UL) return 0;
+        for (int i = 0; i < MaxWithdrawnOwners; i++)
+            if (_withdrawnOwner[i] == owner) return _withdrawnMask[i];
+        return 0;
+    }
+
+    private void ClearWithdrawn()
+    {
+        Array.Clear(_withdrawnOwner, 0, _withdrawnOwner.Length);
+        Array.Clear(_withdrawnMask, 0, _withdrawnMask.Length);
+    }
+
+    // ---------------------------------------------------------------- inbound kind7 report
+
+    // `sender` is the verified player lookup of the machine that sent the kind7 block; `report.Flags`
+    // says which role it speaks in.
+    public bool Accept(ulong sender, in Report report)
+    {
+        if (sender == 0UL || report.Owner == 0UL) return false;
+        if (report.Flags > FlagMedicalGiver) return false;
+        if (report.Ammo > MaxCount || report.Tool > MaxCount || report.Medical > MaxCount) return false;
+        if (report.Flags == FlagMedicalGiver)
+        {
+            if (report.Ammo != 0 || report.Tool != 0) return false;
+            if (report.Known != 0 && report.Known != KnownMedical) return false;
+        }
+        else
+        {
+            if ((report.Known & ~KnownAll) != 0) return false;
+            // A self report describes the sender's own row only; claiming somebody else's is an owner mismatch.
+            if (report.Flags == FlagSelfReport && sender != report.Owner) return false;
+        }
+
+        int index = Find(sender, report.Flags, report.Owner);
+        if (index < 0) return Insert(sender, in report);
+
+        Chain held = _chains[index];
+        if (report.Revision <= held.Revision) return false;       // duplicate or out-of-order within the generation
+        // Known=0 is a withdrawal: it may carry smaller counts to retract a confirmation. Anything else
+        // that reports fewer packs than the chain already stated is a suspicious regression and is refused.
+        if (report.Known != 0 && (report.Ammo < held.Ammo || report.Tool < held.Tool || report.Medical < held.Medical))
+            return false;
+
+        // A known bit that was true and is cleared by this newer report was explicitly withdrawn: latch it
+        // for display only, so a complete recorded split cannot turn it back into a derived zero.
+        LatchWithdrawn(report.Owner, (byte)(held.Known & ~report.Known));
+        held.Revision = report.Revision;
+        if (report.Ammo > held.Ammo) held.Ammo = report.Ammo;
+        if (report.Tool > held.Tool) held.Tool = report.Tool;
+        if (report.Medical > held.Medical) held.Medical = report.Medical;
+        held.Known = report.Known;
+        _chains[index] = held;
+        return true;
+    }
+
+    private bool Insert(ulong sender, in Report report)
+    {
+        if (report.Revision == 0U || _count >= MaxChains) return false;
+        _chains[_count++] = new Chain
+        {
+            Sender = sender, Owner = report.Owner, Flags = report.Flags, Known = report.Known,
+            Revision = report.Revision, Ammo = report.Ammo, Tool = report.Tool, Medical = report.Medical,
+        };
+        return true;
+    }
+
+    // ---------------------------------------------------------------- lifetime
+
+    // Drops every chain sent by or about `peer`: a member replaced in a seat, a departed member, an old host
+    // after migration. Nothing the peer said - or that was said about the peer - can come back.
+    public bool Forget(ulong peer)
+    {
+        if (peer == 0UL) return false;
+        bool removed = false;
+        for (int i = 0; i < _count; )
+        {
+            if (_chains[i].Sender == peer || _chains[i].Owner == peer)
+            {
+                LatchWithdrawn(_chains[i].Owner, _chains[i].Known);
+                _count--;
+                _chains[i] = _chains[_count];
+                _chains[_count] = default;
+                removed = true;
+                continue;
+            }
+            i++;
+        }
+        return removed;
+    }
+
+    // New run / lobby / role: every chain goes, so a previous run's confirmations cannot survive.
+    // The withdrawal latches go with them: a fresh run starts from no history at all.
+    public void Clear()
+    {
+        Array.Clear(_chains, 0, _chains.Length);
+        _count = 0;
+        ClearWithdrawn();
+    }
+
+    // Host migration, role/roster change or host restart: every chain goes and every confirmation it held
+    // is latched as withdrawn, so a later complete split cannot resurrect an invalidated zero.
+    public void WithdrawAndClear()
+    {
+        for (int i = 0; i < _count; i++) LatchWithdrawn(_chains[i].Owner, _chains[i].Known);
+        Array.Clear(_chains, 0, _chains.Length);
+        _count = 0;
+    }
+
+    // ---------------------------------------------------------------- the one projection
+
+    // Resolves one owner's three counts and their exactness mask from the local baseline, the accepted
+    // chains and the roster integrity the caller provided. Pure: calling it never changes the ledger.
+    public Result Project(in Query q)
+    {
+        Result result = default;
+        if (q.Owner == 0UL) return result;
+
+        uint ammo = q.LocalAmmo, tool = q.LocalTool, medical = q.LocalMedical;
+        byte localKnown = (byte)(q.LocalKnown & KnownAll);
+
+        bool hasKnownAmmo = (localKnown & KnownAmmo) != 0;
+        bool hasKnownTool = (localKnown & KnownTool) != 0;
+        bool hasKnownMedical = (localKnown & KnownMedical) != 0;
+        uint knownAmmo = ammo, knownTool = tool, knownMedical = medical;
+
+        ulong giverSum = 0;
+        uint localChainMedical = 0;
+        bool strayGiver = false;
+
+        for (int i = 0; i < _count; i++)
+        {
+            Chain c = _chains[i];
+            if (c.Owner != q.Owner) continue;
+            if (c.Flags == FlagMedicalGiver)
+            {
+                if (c.Sender == q.Local)
+                {
+                    // Same source as the caller's own contribution: one cumulative count, maxed below.
+                    if (c.Medical > localChainMedical) localChainMedical = c.Medical;
+                    continue;
+                }
+                giverSum += c.Medical;
+                // A giver outside the verified roster means the roster changed under the run: no coverage.
+                if (q.Members != null && !Contains(q.Members, c.Sender)) strayGiver = true;
+                continue;
+            }
+            if (c.Flags == FlagHostSummary)
+            {
+                // The host never adds its own summary back, and only the current host's summary is used; a
+                // former host's packet stays in its chain but stops being evidence the moment Host changes.
+                if (q.IsHost && c.Sender == q.Local) continue;
+                if (c.Sender != q.Host) continue;
+            }
+
+            // Self report and host summary: the same cumulative figure seen elsewhere -> max.
+            if (c.Ammo > ammo) ammo = c.Ammo;
+            if (c.Tool > tool) tool = c.Tool;
+            if (c.Medical > medical) medical = c.Medical;
+            if ((c.Known & KnownAmmo) != 0 && (!hasKnownAmmo || c.Ammo > knownAmmo)) { hasKnownAmmo = true; knownAmmo = c.Ammo; }
+            if ((c.Known & KnownTool) != 0 && (!hasKnownTool || c.Tool > knownTool)) { hasKnownTool = true; knownTool = c.Tool; }
+            if ((c.Known & KnownMedical) != 0 && (!hasKnownMedical || c.Medical > knownMedical)) { hasKnownMedical = true; knownMedical = c.Medical; }
+        }
+
+        uint localGiver = q.LocalGiverMedical > localChainMedical ? q.LocalGiverMedical : localChainMedical;
+        giverSum += localGiver;
+        ulong giverTotal = giverSum > uint.MaxValue ? uint.MaxValue : giverSum;
+        uint witnessMedical = medical;
+        if (giverTotal > medical) medical = (uint)giverTotal;
+
+        // Medical whole-run proof from every source's Flags 2 report; only exact when no witness is higher.
+        if (CoverageHolds(q, strayGiver) && giverTotal >= witnessMedical)
+        {
+            hasKnownMedical = true;
+            knownMedical = medical;
+        }
+        // Host's independent zero proof: valid only on the host and only while no evidence has a positive.
+        if (q.IsHost && q.HostCanConfirmNoMedical && medical == 0U)
+        {
+            hasKnownMedical = true;
+            knownMedical = 0U;
+        }
+
+        result.Ammo = ammo;
+        result.Tool = tool;
+        result.Medical = medical;
+        byte known = 0;
+        if (hasKnownAmmo && knownAmmo == ammo) known |= KnownAmmo;
+        if (hasKnownTool && knownTool == tool) known |= KnownTool;
+        if (hasKnownMedical && knownMedical == medical) known |= KnownMedical;
+        result.Known = known;
+        result.Withdrawn = WithdrawnOf(q.Owner);
+        return result;
+    }
+
+    private bool CoverageHolds(in Query q, bool strayGiver)
+    {
+        if (!q.Complete || strayGiver || q.Members == null) return false;
+        int length = q.Members.Length;
+        if (length < 1 || length > 4) return false;               // GTFO holds four seats; anything else is not a roster
+        bool localListed = false;
+        for (int i = 0; i < length; i++)
+        {
+            ulong member = q.Members[i];
+            if (member == 0UL) return false;
+            for (int j = 0; j < i; j++)
+                if (q.Members[j] == member) return false;         // a malformed roster proves nothing
+            if (member == q.Local)
+            {
+                localListed = true;
+                if (!q.LocalGiverCovered) return false;           // the local source must be covered too
+                continue;
+            }
+            int index = Find(member, FlagMedicalGiver, q.Owner);
+            if (index < 0 || (_chains[index].Known & KnownMedical) == 0) return false;
+        }
+        return localListed;
+    }
+
+    private int Find(ulong sender, byte flags, ulong owner)
+    {
+        for (int i = 0; i < _count; i++)
+        {
+            Chain c = _chains[i];
+            if (c.Sender == sender && c.Flags == flags && c.Owner == owner) return i;
+        }
+        return -1;
+    }
+
+    private static bool Contains(ulong[] members, ulong who)
+    {
+        for (int i = 0; i < members.Length; i++)
+            if (members[i] == who) return true;
+        return false;
+    }
 }

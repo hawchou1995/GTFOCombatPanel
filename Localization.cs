@@ -616,6 +616,16 @@ public static class CombatStrings
         return Compound(efficiency, total>0?Count(ammo):Unknown, consistent?Count(tool):Unknown,
             Count(hostMedicalObserved));
     }
+    // Supply view 2.0: the three kinds are independently confirmed. A set known bit prints its count even at
+    // zero; an unknown bit still prints a trusted positive as an integer, and only an unproven zero is `?`.
+    public static string SupplyCellView(string efficiency, byte known, long ammoUses, long toolUses, long medicalUses)
+        => Compound(efficiency, SupplyViewKind(known & 1, ammoUses), SupplyViewKind(known & 2, toolUses),
+            SupplyViewKind(known & 4, medicalUses));
+    private static string SupplyViewKind(int flag, long value)
+    {
+        long count = value > 0 ? value : 0;
+        return flag != 0 || count > 0 ? Count(count) : Unknown;
+    }
     // The supply row's label, in the two texts the archived settlement files are keyed by.
     public static string SupplyRowLabel { get { return Pick("补给效率 / 弹药包 / 工具包 / 血包", "Supply efficiency / ammo / tool / med"); } }
     // 1.19.60: the released three-field label and the three-field cell beside it are **public API only** now - the

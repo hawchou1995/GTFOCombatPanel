@@ -52,6 +52,10 @@ internal static class CombatSync
     // session spent 243 of this mod's 634 lines on three shapes that repeat every couple of seconds for the whole
     // expedition (supply kinds 161, row 49, snapshot 33). Nothing about the wire changes; only the rate it is spoken at.
     private static readonly SyncLogPolicy Packets = new SyncLogPolicy();
+    // 1.19.100: kind-7 accepted/refused totals since the last lobby or expedition reset. This is the whole kind-7
+    // diagnostic: an enable line at arm and one summary at the existing flush points, never a line per packet and
+    // never a player name or lookup.
+    private static int _supplyAccepted, _supplyRefused;
     private static eGameStateName _lastState = eGameStateName.Lobby;
     // The level clock for the inbound diagnostic, and the two once-per-level lines it guards. A squad that
     // exchanges nothing looks identical, from either screen, to a build that cannot exchange anything, so
@@ -170,6 +174,11 @@ internal static class CombatSync
             // `Exchange.Report` is an `Action<string>`; the per-packet policy needs the bool `Line` returns, so the
             // exchange's own lines keep their existing exactly-once behaviour through a discard wrapper.
             Exchange.Report = text => { Line(text); };
+            // 1.19.100: the three per-run capture delegates the exchange reads to build and project kind7 supply
+            // evidence. They only read the trackers; a machine without capture hooks answers "not proven" rather
+            // than inventing a zero.
+            Exchange.ConfigureSupplyEvidence(SupplyTracker.LocalSupplyMask, SupplyTracker.LocalMedicalContribution, SupplyTracker.HostCanConfirmNoMedical);
+            Plugin.Logger.LogInfo("[DIAG] squad sync supply evidence: enabled; kind=7 rides the same transport beside the rows; the exchange verifies the sender, role and run before filing; one accepted/refused summary is written per reset and no per-packet line is written.");
             SquadNet.OnHello = OnHello;
             SquadNet.OnSnapshot = OnSnapshot;
             SquadNet.OnProtocolMismatch = OnProtocolMismatch;
@@ -185,6 +194,9 @@ internal static class CombatSync
             // 1.19.80: one player's own penetration pair, stated by the machine that owns that row. A peer that does not
             // know the kind never sends one, and every other packet this build reads keeps its meaning.
             SquadNet.OnPenetrationReport = OnPenetrationReport;
+            // 1.19.100: one seat's supply evidence block, stated over its own kind beside the rows. A peer that does not
+            // know the kind never sends one, and every other packet this build reads keeps its meaning.
+            SquadNet.OnSupplyEvidence = OnSupplyEvidence;
             // 1.19.80: the run this machine is in, for the queue's own fence. A packet the channel accepted in one run is
             // dropped if it is still queued when this machine has moved to the next one; in-frame packets are unaffected,
             // because the two reads happen inside the same frame and see the same counter.
@@ -465,6 +477,7 @@ internal static class CombatSync
                 if (send.Kind == SquadSendKind.MedicalReceipt) { SquadNet.SendMedicalReceipt(target, send.Receipt, send.Generation); continue; }
                 if (send.Kind == SquadSendKind.ScanRoundEstimate) { SquadNet.SendScanRoundEstimate(target, send.Estimate, send.Generation); continue; }
                 if (send.Kind == SquadSendKind.PenetrationReport) { SquadNet.SendPenetrationReport(target, send.Penetration, send.Generation); continue; }
+                if (send.Kind == SquadSendKind.SupplyEvidence) { SquadNet.SendSupplyEvidence(target, send.Evidence, send.Generation); continue; }
                 SquadNet.SendSnapshot(target, send.Snapshot, send.Generation);
                 rows++;
                 if (firstRowPeer == 0UL) firstRowPeer = send.Target;
@@ -688,6 +701,23 @@ internal static class CombatSync
         catch (Exception error) { FailLine("penetration", "penetration", error); }
     }
 
+    // 1.19.100: one supply evidence block a peer stated about a seat - its own row (Flags=0), the current host's
+    // summary about that seat (Flags=1), or a giver's cumulative medical contribution (Flags=2). Nothing is decided
+    // or written here: the exchange verifies the real transport sender against the roster, the current role and
+    // both run counters before it files the block in its supply ledger, and nothing here answers a handshake or
+    // credits a pack count. The accounting is a pair of totals flushed with the packet summary, never one line per
+    // packet, and no player name or lookup is in it.
+    private static void OnSupplyEvidence(ulong sender, uint generation, SupplyEvidence evidence)
+    {
+        try
+        {
+            SquadDecision decision = Exchange.OnSupplyEvidence(sender, generation, evidence, Now);
+            if (decision.Accepted) { Note(sender); _supplyAccepted++; }
+            else _supplyRefused++;
+        }
+        catch (Exception error) { FailLine("supply evidence", "supply evidence", error); }
+    }
+
     // What this machine was told the squad's current host grouped for one player, or 0 when it was told nothing. The
     // settlement board asks this only for a row that carries no measured count of its own, on a machine that is not the
     // host - the host groups its own figures locally (`ScanRoundEstimates`). The box is asked for one authority only, so a
@@ -879,9 +909,24 @@ internal static class CombatSync
     {
         string summary = Packets.Summary();
         Packets.Reset();
-        if (string.IsNullOrEmpty(summary)) return;
-        try { Plugin.Logger.LogInfo("[DIAG] squad sync packet log summary (" + where + "): " + summary + "; each suppressed line is one packet of this build's protocol, so packet counts are unchanged."); }
+        if (!string.IsNullOrEmpty(summary))
+        {
+            try { Plugin.Logger.LogInfo("[DIAG] squad sync packet log summary (" + where + "): " + summary + "; each suppressed line is one packet of this build's protocol, so packet counts are unchanged."); }
+            catch (Exception error) { if (!_loggedSendError) { _loggedSendError = true; Plugin.Logger?.LogWarning("a squad diagnostic line could not be written: " + error.Message); } }
+        }
+        FlushSupplySummary(where);
+    }
+
+    // 1.19.100: the kind-7 accepted/refused totals since the last reset, as one line. No player name or lookup is in
+    // it: it says whether the extension is enabled and whether blocks are arriving, and nothing that would repeat
+    // for a whole expedition.
+    private static void FlushSupplySummary(string where)
+    {
+        if (_supplyAccepted == 0 && _supplyRefused == 0) return;
+        try { Plugin.Logger.LogInfo("[DIAG] squad sync supply evidence summary (" + where + "): accepted=" + _supplyAccepted + "; refused=" + _supplyRefused + "; no per-packet lines are written for kind 7."); }
         catch (Exception error) { if (!_loggedSendError) { _loggedSendError = true; Plugin.Logger?.LogWarning("a squad diagnostic line could not be written: " + error.Message); } }
+        _supplyAccepted = 0;
+        _supplyRefused = 0;
     }
 
     private static ulong OwnLookup()

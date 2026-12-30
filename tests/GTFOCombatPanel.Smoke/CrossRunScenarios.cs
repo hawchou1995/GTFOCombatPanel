@@ -487,7 +487,9 @@ internal static class CrossRunScenarios
             "an empty expedition id under the same host restores no old host-run row (cached="
             + blank.Exchange.CachedRows + ", hasHostDamageForLocal=" + blank.Exchange.HasHostDamageForLocal + ")");
 
-        // The same expedition id restores the host's old host-run row and nothing of another client's old generation.
+        // The same expedition id restores the host's old host-run row and the other client's row still in that
+        // same expedition at its own unchanged run (the roster still holds PeerB; the next run of this machine
+        // is the immediately following one under the same host).
         Squad peerOld = Squad.Of(Local, Host, PeerB, PeerC);
         peerOld.Begin(Expedition);
         Deliver(SquadPackets.Hello(PeerB, RejoinRun, SyncProtocol.Version), PeerB);
@@ -497,8 +499,8 @@ internal static class CrossRunScenarios
         Deliver(SquadPackets.Hello(Host, RejoinRun, SyncProtocol.Version), Host);
         Deliver(SquadPackets.Snapshot(HostRowOf(Host, 900.0), RejoinRun, SyncProtocol.Version), Host);
         Deliver(SquadPackets.Snapshot(RowOf(PeerB, 400.0, 0, 0, 0, 0), RejoinRun, SyncProtocol.Version), PeerB);
-        check(peerOld.Exchange.CachedRows == 1 && peerOld.Exchange.HasSnapshot(Host) && !peerOld.Exchange.HasSnapshot(PeerB),
-            "same expedition id: the host's old host-run row is restored while another client's old generation is still refused (cached="
+        check(peerOld.Exchange.CachedRows == 2 && peerOld.Exchange.HasSnapshot(Host) && peerOld.Exchange.HasSnapshot(PeerB),
+            "same expedition id: the host's old host-run row and the other client's row still in that expedition are restored (cached="
             + peerOld.Exchange.CachedRows + ", hasHost=" + peerOld.Exchange.HasSnapshot(Host) + ", hasPeer="
             + peerOld.Exchange.HasSnapshot(PeerB) + ")");
 

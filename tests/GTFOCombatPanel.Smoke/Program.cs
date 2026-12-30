@@ -89,8 +89,53 @@ internal static partial class Program
         Check(retainedSplit.SelfSupplyKindsKnown && retainedSplit.SelfAmmoUses == 1
             && !retainedSplit.SelfMedicalComplete && !retainedSplit.SelfMedicalKnown,
             "withdrawal also applies when a larger covered split is retained from the prior snapshot");
+        // Whole-run coverage with an intact local ammo/tool capture path confirms an all-zero split across
+        // repeated settlement snapshots; withdrawal, late/lost coverage and positive/unknown rows stay honest.
+        var supplyZero = new CombatPlayer(105);
+        supplyZero.Impact.SetMedicalCoverage(true);
+        supplyZero.Impact.SetZeroSupplyKindsCoverage(true);
+        var supplyRows = new SettlementRows();
+        var supply1 = supplyRows.Update(new[] { supplyZero }, 1)[0].Impact;
+        var supply2 = supplyRows.Update(new[] { supplyZero }, 1)[0].Impact;
+        Check(supply1.SelfSupplyKindsKnown && supply2.SelfSupplyKindsKnown && supply2.SelfMedicalComplete && supply2.SelfMedicalKnown,
+            "covered all-zero supply split survives repeated settlement updates");
+        Check(CombatStrings.SupplyCellWithHostObservation("—", supply2.SelfSupplyUses, supply2.SelfAmmoUses,
+            supply2.SelfToolUses, supply2.SelfMedicalUses, supply2.SelfSupplyKindsKnown, supply2.SelfMedicalComplete, 0)
+            == "— / 0 / 0 / 0", "covered all-zero row with intact ammo/tool path prints all three zeros");
+        supplyZero.Impact.SetMedicalCoverage(false);
+        supplyZero.Impact.SetZeroSupplyKindsCoverage(false);
+        var supplyWithdrawn = supplyRows.Update(new[] { supplyZero }, 1)[0].Impact;
+        Check(!supplyWithdrawn.SelfSupplyKindsKnown && !supplyWithdrawn.SelfMedicalComplete && !supplyWithdrawn.SelfMedicalKnown
+            && CombatStrings.SupplyCellWithHostObservation("—", supplyWithdrawn.SelfSupplyUses, supplyWithdrawn.SelfAmmoUses,
+                supplyWithdrawn.SelfToolUses, supplyWithdrawn.SelfMedicalUses, supplyWithdrawn.SelfSupplyKindsKnown,
+                supplyWithdrawn.SelfMedicalComplete, 0) == "—",
+            "withdrawn zero coverage is not resurrected as a fabricated zero");
+        var supplyInvalidated = new CombatPlayer(109);
+        supplyInvalidated.Impact.SetMedicalCoverage(true);
+        supplyInvalidated.Impact.SetZeroSupplyKindsCoverage(true);
+        var invalidRows = new SettlementRows();
+        invalidRows.Update(new[] { supplyInvalidated }, 1);
+        supplyInvalidated.Impact.SetZeroSupplyKindsCoverage(false);
+        var invalidated = invalidRows.Update(new[] { supplyInvalidated }, 1)[0].Impact;
+        Check(!invalidated.SelfSupplyKindsKnown && invalidated.SelfMedicalComplete
+            && CombatStrings.SupplyCellWithHostObservation("—", invalidated.SelfSupplyUses, invalidated.SelfAmmoUses,
+                invalidated.SelfToolUses, invalidated.SelfMedicalUses, invalidated.SelfSupplyKindsKnown,
+                invalidated.SelfMedicalComplete, 0).EndsWith("/ ? / ? / 0", StringComparison.Ordinal),
+            "a lost ammo/tool capture path withdraws only the kind split, never faking zeros");
+        var supplyPositive = new CombatPlayer(106);
+        supplyPositive.Impact.CreditSelfSupply(SupplyPackKind.Ammo);
+        supplyPositive.Impact.SetZeroSupplyKindsCoverage(false);
+        supplyPositive.Impact.SetZeroSupplyKindsCoverage(true);
+        Check(supplyPositive.Impact.SelfSupplyKindsKnown && supplyPositive.Impact.SelfAmmoUses == 1,
+            "all-zero coverage never rewrites a positive split");
+        var supplyUnknown = new CombatPlayer(107);
+        supplyUnknown.Impact.CreditSelfSupplyUnknown();
+        supplyUnknown.Impact.SetZeroSupplyKindsCoverage(true);
+        Check(supplyUnknown.Impact.SelfSupplyUses == 1 && !supplyUnknown.Impact.SelfSupplyKindsKnown,
+            "all-zero coverage never classifies an unknown consumption");
         Release11994Scenarios.RunInto(Check);
         Release11997Scenarios.RunInto(Check);
+        HostMedicalProjectionScenarios.RunInto(Check);
         SettlementHandoffScenarios();
         RunScoutSleepScenarios();
         RunEwcDamageScenarios();
@@ -2456,8 +2501,18 @@ internal static partial class Program
         Console.WriteLine("---- 1.19.79 (b): a reused display row never prints another player's history ----");
         RunProjectFrameScenarios();
         RunSettlementWidthPassScenarios();
+        RunSupplyView20Scenarios();
+        RunSupplyEvidenceWireScenarios();
+        RunSupplyLedger20Scenarios();
+        RunSupplyExchange20Scenarios();
+        RunSupplyResumeScenarios();
+        RunSupplyTransport20Scenarios();
+        RunSupplyRelay20Scenarios();
         RunHawCoreTask2Scenarios();
         RunRelease11998Scenarios();
+        RunSupplySequenceScenarios();
+        RunCacheLifetimeScenarios();
+        RunMedicalZeroScenarios();
         Console.WriteLine($"PASS: {_assertions} combat-panel assertions");
     }
     // The same slot arithmetic HudTable.BuildGrid performs at runtime, with every geometry constant

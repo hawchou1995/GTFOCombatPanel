@@ -3,6 +3,7 @@ param(
     [string]$DotnetExe = 'dotnet',
     [string]$GTFO_DIR = $env:GTFO_DIR,
     [string]$BuildOutputDirectory,
+    [string]$HawCoreDll,
     [switch]$DisableEwcBridge
 )
 
@@ -13,6 +14,15 @@ if ([string]::IsNullOrWhiteSpace($GTFO_DIR)) {
 }
 $GTFO_DIR = (Resolve-Path -LiteralPath $GTFO_DIR).Path
 $env:GTFO_DIR = $GTFO_DIR
+$repoRoot = Split-Path -Parent $projectRoot
+if ([string]::IsNullOrWhiteSpace($HawCoreDll)) {
+    $HawCoreDll = Join-Path $repoRoot 'core\HawCore\bin\Release\net6.0\HawCore.dll'
+}
+if (-not (Test-Path -LiteralPath $HawCoreDll -PathType Leaf)) {
+    throw "Required HawCore build is missing: $HawCoreDll. Build core/HawCore first or pass -HawCoreDll."
+}
+$HawCoreDll = (Resolve-Path -LiteralPath $HawCoreDll).Path
+$env:HAWCORE_DLL = $HawCoreDll
     $pluginProject = Join-Path $projectRoot 'GTFOCombatPanel.csproj'
     $testProject = Join-Path $projectRoot 'tests\GTFOCombatPanel.Smoke\GTFOCombatPanel.Smoke.csproj'
     if ([string]::IsNullOrWhiteSpace($BuildOutputDirectory)) { $BuildOutputDirectory = Join-Path $projectRoot 'bin\Release' }
@@ -32,6 +42,7 @@ foreach ($required in @(
 Push-Location $projectRoot
 try {
     Write-Host "GTFO_DIR=$GTFO_DIR"
+    Write-Host "HawCoreDll=$HawCoreDll"
     $profileEwcDirectory = Join-Path $GTFO_DIR 'BepInEx\plugins\Dinorush-ExtraWeaponCustomization'
     $profileEwcDll = Join-Path $profileEwcDirectory 'ExtraWeaponCustomization.dll'
     if ($DisableEwcBridge) {
@@ -49,7 +60,7 @@ try {
     Write-Host "EWC_DIR=$ewcDirectory; EWC_PRESENT=$(Test-Path -LiteralPath $selectedEwcDll); BRIDGE_DISABLED=$DisableEwcBridge"
     Write-Host 'Building against the installed GTFO BepInEx and Interop assemblies...'
     $outputPath = $BuildOutputDirectory.TrimEnd('\') + '\'
-    & $DotnetExe build $pluginProject --configuration Release --verbosity minimal "-p:GTFO_DIR=$GTFO_DIR" "-p:EWC_DIR=$ewcDirectory" "-p:OutputPath=$outputPath"
+    & $DotnetExe build $pluginProject --configuration Release --verbosity minimal "-p:GTFO_DIR=$GTFO_DIR" "-p:EWC_DIR=$ewcDirectory" "-p:HawCoreDll=$HawCoreDll" "-p:OutputPath=$outputPath"
     if ($LASTEXITCODE -ne 0) { throw "Plugin build failed with exit code $LASTEXITCODE" }
     if (-not (Test-Path -LiteralPath $pluginDll -PathType Leaf)) { throw "Build did not produce $pluginDll" }
     & (Join-Path $PSScriptRoot 'Test-ScoutHookSafety.ps1') -PluginDll $pluginDll -CecilDll (Join-Path $GTFO_DIR 'BepInEx\core\Mono.Cecil.dll')
@@ -58,10 +69,9 @@ try {
     # that does not have EWC at all. The projectile bridge is always compiled in instead, and binds EWC's
     # public events by reflection at runtime - so dropping the reference must not drop the capability.
     if ($pluginReferences -contains 'ExtraWeaponCustomization') { throw 'The public plugin must not reference ExtraWeaponCustomization.' }
-    [Reflection.Assembly]::LoadFrom((Join-Path $GTFO_DIR 'BepInEx\core\Mono.Cecil.dll')) | Out-Null
-    $module = [Mono.Cecil.ModuleDefinition]::ReadModule($pluginDll)
-    $bridgeType = @($module.Types | Where-Object { $_.FullName -eq 'HawChow.GTFOCombatPanel.EwcProjectileBridge' })
-    if ($bridgeType.Count -ne 1) { throw 'The dependency-free EWC projectile bridge must be compiled into every build.' }
+    $coreModule = [Mono.Cecil.ModuleDefinition]::ReadModule($HawCoreDll)
+    $bridgeType = @($coreModule.Types | Where-Object { $_.FullName -eq 'HawChow.GTFOCombatPanel.EwcProjectileBridge' })
+    if ($bridgeType.Count -ne 1) { throw 'The dependency-free EWC projectile bridge must be compiled into every build (HawCore.dll).' }
     Write-Host 'OPTIONAL_EWC_BRIDGE: PASS (no assembly reference; runtime event binding compiled in)'
     if ($DisableEwcBridge) { Write-Host 'EWC_API_CONTRACT: skipped by -DisableEwcBridge' }
     elseif (Test-Path -LiteralPath $selectedEwcDll -PathType Leaf) {
@@ -78,11 +88,13 @@ try {
     Write-Host 'Running HawCore global settings wiring tests...'
     & $DotnetExe run --project (Join-Path $projectRoot 'tests\GTFOCombatPanel.GlobalSettings\GTFOCombatPanel.GlobalSettings.csproj') --configuration Release --verbosity minimal "-p:GTFO_DIR=$GTFO_DIR"
     if ($LASTEXITCODE -ne 0) { throw "Global settings tests failed with exit code $LASTEXITCODE" }
-    # The supply suite reads the DLL this run just built (`PANEL_DLL`): `DisinfectionWiringScenarios` whitelists every
-    # call in the give's open/close, the two installed slots and the healer's guard, which is the positive constraint the
-    # source-shape gates below cannot make.
-    Write-Host "Running supply giver attribution tests against $pluginDll..."
+    # The supply suite reads the DLL this run just built: `HAWCORE_DLL` is the shared collecting/ledger build and
+    # `PANEL_DLL` is the UI build. `DisinfectionWiringScenarios` whitelists every call in the give's open/close,
+    # the two installed slots and the healer's guard, which is the positive constraint the source-shape gates below
+    # cannot make.
+    Write-Host "Running supply giver attribution tests against $pluginDll and $HawCoreDll..."
     $env:PANEL_DLL = $pluginDll
+    $env:HAWCORE_DLL = $HawCoreDll
     & $DotnetExe run --project (Join-Path $projectRoot 'tests\GTFOCombatPanel.Supply\GTFOCombatPanel.Supply.csproj') --configuration Release --verbosity minimal
     if ($LASTEXITCODE -ne 0) { throw "Supply attribution tests failed with exit code $LASTEXITCODE" }
     Write-Host 'Running native scan request/confirmation pipeline replay...'
@@ -97,13 +109,21 @@ try {
     if ($manifest.name -ne 'CombatPanel' -or $manifest.version_number -ne $pluginVersion) {
         throw "Thunderstore package name/version mismatch: the manifest says '$($manifest.version_number)', the plugin says '$pluginVersion'."
     }
-    $hawManifest = Join-Path (Split-Path $projectRoot -Parent) 'HawCore/Thunderstore/manifest.json'
-    $fixture = Join-Path $projectRoot 'HawCore/Thunderstore/manifest.json'
-    if (Test-Path -LiteralPath $fixture) { $hawManifest = $fixture }
-    if (-not (Test-Path -LiteralPath $hawManifest)) { throw 'A verified HawCore manifest is required for dependency validation.' }
+    $hawManifest = Join-Path $repoRoot 'core\HawCore\Thunderstore\manifest.json'
+    if (-not (Test-Path -LiteralPath $hawManifest)) { throw 'A verified sibling core/HawCore/Thunderstore/manifest.json is required for dependency validation.' }
     $hawVersion = (Get-Content -Raw -Encoding UTF8 -LiteralPath $hawManifest | ConvertFrom-Json).version_number
-    if ($manifest.dependencies.Count -ne 2 -or $manifest.dependencies[0] -ne 'BepInEx-BepInExPack_GTFO-3.2.4' -or $manifest.dependencies[1] -ne 'HawChow-HawCore-1.1.8' -or [version]$hawVersion -lt [version]'1.1.8') {
-        throw 'Package must depend only on the BepInEx GTFO pack and the established minimum HawChow-HawCore-1.1.8; the available core must satisfy it.'
+    if ([version]$hawVersion -lt [version]'1.3.24') {
+        throw "The sibling HawCore manifest says $hawVersion; CombatPanel 1.19.101 requires HawCore 1.3.24 or newer."
+    }
+    $hawDllVersion = [Reflection.AssemblyName]::GetAssemblyName($HawCoreDll).Version
+    if ($hawDllVersion -ne [version]($hawVersion + '.0')) {
+        throw "HawCoreDll '$HawCoreDll' is version $hawDllVersion but the sibling HawCore manifest is $hawVersion; build the current core or pass the matching -HawCoreDll."
+    }
+    if ($manifest.dependencies.Count -ne 2 -or $manifest.dependencies[0] -ne 'BepInEx-BepInExPack_GTFO-3.2.4' -or $manifest.dependencies[1] -ne 'HawChow-HawCore-1.3.25') {
+        throw 'Package must depend only on the BepInEx GTFO pack and HawChow-HawCore-1.3.25.'
+    }
+    if (-not (Get-Content (Join-Path $projectRoot 'Plugin.cs') -Raw).Contains('[BepInDependency(HawCoreLink.HawCorePluginGuid, ">=1.3.24")]')) {
+        throw 'Plugin.cs must declare BepInDependency on HawChow.HawCore >=1.3.24.'
     }
     if ($manifest.description.Length -gt 256) {
         throw "Thunderstore rejects a manifest description longer than 256 characters; this one is $($manifest.description.Length)."
@@ -334,14 +354,18 @@ try {
     # three-valued fact merged monotonically (never "no remote seat was seen once"), an application whose native call
     # threw and a give the hook could not read are counted instead of dropped, and the refusal is one line per change of
     # answer plus one line when the run settles. The rule itself and its refusals are asserted by the supply suite.
+    $runtimePath = Join-Path $repoRoot 'core\HawCore\Modules\CombatSharing\CombatSharingRuntime.cs'
+    if (-not (Test-Path -LiteralPath $runtimePath -PathType Leaf)) { throw "Required shared combat runtime source is missing: $runtimePath" }
+    $runtimeSource = Get-Content -LiteralPath $runtimePath -Raw
+    $runtimeCode = (($runtimeSource -split "`n") | ForEach-Object { ($_ -split '//')[0] }) -join "`n"
     $panelSource = Get-Content (Join-Path $projectRoot 'PanelBehaviour.cs') -Raw
     $panelCode = (($panelSource -split "`n") | ForEach-Object { ($_ -split '//')[0] }) -join "`n"
     $coverageCode = (((Get-Content (Join-Path $projectRoot 'MedicalCoverage.cs') -Raw) -split "`n") | ForEach-Object { ($_ -split '//')[0] }) -join "`n"
     $supplyCode = (((Get-Content (Join-Path $projectRoot 'SupplyTracker.cs') -Raw) -split "`n") | ForEach-Object { ($_ -split '//')[0] }) -join "`n"
     $packCode = (((Get-Content (Join-Path $projectRoot 'PackApplication.cs') -Raw) -split "`n") | ForEach-Object { ($_ -split '//')[0] }) -join "`n"
-    $refreshAt = $panelCode.IndexOf('SupplyTracker.RefreshMedicalCoverage();', [StringComparison]::Ordinal)
-    $snapshotAt = $panelCode.IndexOf('CombatTracker.ObserveState(state);', [StringComparison]::Ordinal)
-    $refreshesOnce = $refreshAt -ge 0 -and $refreshAt -eq $panelCode.LastIndexOf('SupplyTracker.RefreshMedicalCoverage();', [StringComparison]::Ordinal)
+    $refreshAt = $runtimeCode.IndexOf('SupplyTracker.RefreshMedicalCoverage();', [StringComparison]::Ordinal)
+    $snapshotAt = $runtimeCode.IndexOf('CombatTracker.ObserveState(state);', [StringComparison]::Ordinal)
+    $refreshesOnce = $refreshAt -ge 0 -and $refreshAt -eq $runtimeCode.LastIndexOf('SupplyTracker.RefreshMedicalCoverage();', [StringComparison]::Ordinal)
     $refreshBeforeSnapshot = $refreshAt -ge 0 -and $snapshotAt -gt $refreshAt
     $ruleNeedsTheRun = $coverageCode.Contains('facts.Authority && facts.WholeRun && facts.Roster == MedicalRosterEvidence.AllSeatsAccounted') -and `
         $coverageCode.Contains('&& facts.HumanApplication && facts.BotApplication && facts.HealthGive') -and `
@@ -361,9 +385,48 @@ try {
         $supplyCode.Contains('PackApplicationPatches.HealthGiveInstalled,')
     $refreshAsksTheRule = $supplyCode.Contains('bool covered = MedicalCoverage.Complete(facts);') -and `
         $supplyCode.Contains('player?.Impact?.SetMedicalCoverage(covered);')
-    $runIsAnchored = $supplyCode.Contains('internal static void BeginMedicalRun(bool isMaster, bool fromGenerating) => Anchor.Begin(isMaster, fromGenerating);') -and `
-        $trackerCode.Contains('SupplyTracker.BeginMedicalRun(SNet.IsMaster, state == eGameStateName.Generating);') -and `
-        $coverageCode.Contains('public void Begin(bool isMaster, bool fromGenerating)')
+    function Get-Braced([string]$text, [int]$from) {
+        $open = $text.IndexOf('{', $from)
+        if ($open -lt 0) { return '' }
+        $depth = 0; $quote = [char]0
+        for ($i = $open; $i -lt $text.Length; $i++) {
+            $c = $text[$i]
+            if ($quote -ne [char]0) {
+                if ($c -eq '\') { $i++; continue }
+                if ($c -eq $quote) { $quote = [char]0 }
+                continue
+            }
+            if ($c -eq '"' -or $c -eq "'") { $quote = $c; continue }
+            if ($c -eq '{') { $depth++ }
+            elseif ($c -eq '}') { $depth--; if ($depth -eq 0) { return $text.Substring($open + 1, $i - $open - 1) } }
+        }
+        return ''
+    }
+    function Get-CodeMethodBody([string]$code, [string]$signature) {
+        $at = $code.IndexOf($signature, [StringComparison]::Ordinal)
+        if ($at -lt 0) { return '' }
+        return Get-Braced $code ($at + $signature.Length)
+    }
+    function Get-TightCode([string]$text) { return (($text -replace '\s+', ' ').Trim()) }
+    function Get-CodeIfBlock([string]$text, [string]$condition) {
+        $tight = Get-TightCode $text
+        $head = 'if (' + (Get-TightCode $condition) + ')'
+        $at = $tight.IndexOf($head, [StringComparison]::Ordinal)
+        if ($at -lt 0) { return '' }
+        $i = $at + $head.Length
+        while ($i -lt $tight.Length -and [char]::IsWhiteSpace($tight[$i])) { $i++ }
+        if ($i -ge $tight.Length -or $tight[$i] -ne '{') { return '' }
+        return Get-Braced $tight $i
+    }
+    function Count-Code([string]$text, [string]$needle) { return ([regex]::Matches($text, [regex]::Escape($needle))).Count }
+    $beginBody = Get-TightCode (Get-CodeMethodBody $supplyCode 'internal static void BeginMedicalRun(bool isMaster, bool fromGenerating)')
+    $resetBody = Get-TightCode (Get-CodeMethodBody $trackerCode 'private static void ClearMeasurements(eGameStateName state)')
+    $anchorBeginBody = Get-TightCode (Get-CodeMethodBody $coverageCode 'public void Begin(bool isMaster, bool fromGenerating)')
+    $runIsAnchored = (Count-Code $beginBody 'Anchor.Begin(isMaster, fromGenerating);') -eq 1 -and `
+        (Count-Code $resetBody 'SupplyTracker.BeginMedicalRun(SNet.IsMaster, state == eGameStateName.Generating);') -eq 1 -and `
+        (Count-Code $anchorBeginBody '_begun = true;') -eq 1 -and `
+        $anchorBeginBody.Contains('_fromGenerating = fromGenerating;') -and `
+        $anchorBeginBody.Contains('_masterAtStart = isMaster;')
     $rosterIsThreeValued = $coverageCode.Contains('public void NoteRosterRead(int namedSeats, bool remoteSeat, bool unknownSeat)') -and `
         $supplyCode.Contains('Anchor.NoteRosterRead(named, remote, unknown);') -and `
         $supplyCode.Contains('if (owner.Lookup == 0UL) { unknown = true; continue; }') -and `
@@ -371,12 +434,30 @@ try {
     $lostApplicationAndGiveAreCounted = $packCode.Contains('if (error != null) { tally.InterruptedBrackets++; result.Outcome = PackApplyOutcome.Invalid; return result; }') -and `
         $packCode.Contains('public void NoteUnobservedGive() { _unobservedGives++; }') -and `
         $supplyCode.Contains('Packs.NoteUnobservedGive();')
-    $runSettlesOnce = $supplyCode.Contains('if (Anchor.Frozen) return Anchor.Settled;') -and `
-        $supplyCode.Contains('if (!Anchor.Frozen && IsSettlementState()) Anchor.Freeze(facts);')
-    $diagnosticIsOneLinePerAnswer = $supplyCode.Contains('if (!_coverageLoggedAny || covered != _coverageLoggedCovered') -and `
-        $supplyCode.Contains('Note("medical-coverage-refused-" + reason,') -and `
-        $supplyCode.Contains('if (Anchor.Frozen && !_coverageFinalLogged)') -and `
-        $supplyCode.Contains('Note("medical-coverage-final",')
+    $factsBody = Get-TightCode (Get-CodeMethodBody $supplyCode 'internal static MedicalCoverageFacts CoverageFacts()')
+    $freezeBlock = Get-CodeIfBlock $factsBody '!Anchor.Frozen && IsSettlementState()'
+    $frozenAt = $factsBody.IndexOf('if (Anchor.Frozen) return Anchor.Settled;', [StringComparison]::Ordinal)
+    $freezeAt = $factsBody.IndexOf('Anchor.Freeze(facts);', [StringComparison]::Ordinal)
+    $runSettlesOnce = (Count-Code $factsBody 'if (Anchor.Frozen) return Anchor.Settled;') -eq 1 -and `
+        (Count-Code $factsBody 'Anchor.Freeze(facts);') -eq 1 -and `
+        (Count-Code $freezeBlock 'Anchor.Freeze(facts);') -eq 1 -and `
+        $frozenAt -ge 0 -and $freezeAt -gt $frozenAt
+    $noteBody = Get-TightCode (Get-CodeMethodBody $supplyCode 'private static void NoteCoverageChange(MedicalCoverageFacts facts, bool covered)')
+    $changeCondition = '!_coverageLoggedAny || covered != _coverageLoggedCovered || !string.Equals(reason, _coverageLoggedReason, StringComparison.Ordinal)'
+    $changeBlock = Get-CodeIfBlock $noteBody $changeCondition
+    $finalBlock = Get-CodeIfBlock $noteBody 'Anchor.Frozen && !_coverageFinalLogged'
+    $loggedAt = $changeBlock.IndexOf('_coverageLoggedAny = true;', [StringComparison]::Ordinal)
+    $refusedAt = $changeBlock.IndexOf('Note("medical-coverage-refused-" + reason,', [StringComparison]::Ordinal)
+    $finalLoggedAt = $finalBlock.IndexOf('_coverageFinalLogged = true;', [StringComparison]::Ordinal)
+    $finalNoteAt = $finalBlock.IndexOf('Note("medical-coverage-final",', [StringComparison]::Ordinal)
+    $diagnosticIsOneLinePerAnswer = (Count-Code $noteBody ('if (' + $changeCondition + ')')) -eq 1 -and `
+        (Count-Code $changeBlock '_coverageLoggedAny = true;') -eq 1 -and `
+        (Count-Code $changeBlock 'Note("medical-coverage-refused-" + reason,') -eq 1 -and `
+        (Count-Code $noteBody 'Note("medical-coverage-refused-" + reason,') -eq 1 -and `
+        (Count-Code $finalBlock '_coverageFinalLogged = true;') -eq 1 -and `
+        (Count-Code $finalBlock 'Note("medical-coverage-final",') -eq 1 -and `
+        (Count-Code $noteBody 'Note("medical-coverage-final",') -eq 1 -and `
+        $loggedAt -ge 0 -and $refusedAt -gt $loggedAt -and $finalLoggedAt -ge 0 -and $finalNoteAt -gt $finalLoggedAt
     $latchesPerRun = $supplyCode.Contains('Anchor.Clear();') -and $supplyCode.Contains('ResetCoverage(); }')
     $answerIsWithdrawable = $impactCode.Contains('public void SetMedicalCoverage(bool covered) { SelfMedicalComplete = covered; SelfMedicalKnown = SelfMedicalCredited || covered; }')
     if (-not $refreshesOnce -or -not $refreshBeforeSnapshot -or -not $ruleNeedsTheRun -or -not $unclaimedIsDiagnostic -or `
@@ -467,13 +548,18 @@ try {
     }
     Write-Host 'SUPPLY_DISINFECTION_OUT_OF_EFFICIENCY: PASS (static source check; the behaviour - no sample for a give alone, the packs'' count and mean unchanged beside it, no pack claimed from it, the next heal measured again - is asserted by the supply suite)'
 
-    # 1.19.98: host kill attribution is reached through the reflected HawCore Consumer; keep one
-    # AwardKill entry, no compile-time HawCore reference, and certain attribution only.
+    # 1.19.99: the panel compiles against HawCore's shared stats types (HawCore >=1.3.17) while
+    # host kill attribution still reaches the Consumer through reflection; keep one AwardKill
+    # entry, compile-time core wiring, the reflected bridge, and certain attribution only.
     $bridgeSource = Get-Content (Join-Path $projectRoot 'HostKillSync.cs') -Raw
     $trackerSource = Get-Content (Join-Path $projectRoot 'CombatTracker.cs') -Raw
     $coreSource = Get-Content (Join-Path $projectRoot 'HawCoreLink.cs') -Raw
+    $pluginGateSource = Get-Content (Join-Path $projectRoot 'Plugin.cs') -Raw
     $awardDeclarations = ([regex]::Matches($trackerSource, 'private static void AwardKill\(')).Count
-    $noHardReference = -not ($bridgeSource -match '(?m)^\s*using\s+HawCore' -or $coreSource -match '(?m)^\s*using\s+HawCore')
+    # 1.19.101: the panel hard-depends on HawCore >=1.3.24 (medical-zero display projection); keep the current floor below.
+    $compileTimeCoreWiring = $pluginGateSource.Contains('[BepInDependency(HawCoreLink.HawCorePluginGuid, ">=1.3.24")]') -and
+        $pluginGateSource.Contains('global::HawCore.CombatSharingHooks.SetSupportToolResolver') -and
+        $trackerSource.Contains('global::HawCore.CombatContributions.Publish')
     $hostKillWiring = $trackerSource.Contains('if (!unified && HostKills.UnifiedHostActive) return;') -and `
         $trackerSource.Contains('HostKills.Refresh();') -and $coreSource.Contains('DiscoverConsumer') -and `
         $bridgeSource.Contains('HostKillCaptureActive') -and $bridgeSource.Contains('HintHostKill') -and `
@@ -481,9 +567,9 @@ try {
     $mineOwnerOnly = $trackerSource.Contains('if (mineBlast && mineOwner != 0UL)') -and `
         -not $trackerSource.Contains('HostKills.Hint(enemy, attackerLookup')
     $pluginRefs = $pluginReferences
-    if ($awardDeclarations -ne 1 -or -not $noHardReference -or -not $hostKillWiring -or -not $mineOwnerOnly -or `
-        $pluginRefs -contains 'HawCore') {
-        throw 'Host kill unification must keep one AwardKill entry, reflect only the optional HawCore Consumer, honour zero global ids on the local sink, and hint only certain mine ownership.'
+    if ($awardDeclarations -ne 1 -or -not $compileTimeCoreWiring -or -not $hostKillWiring -or -not $mineOwnerOnly -or `
+        -not ($pluginRefs -contains 'HawCore')) {
+        throw 'Host kill unification must keep one AwardKill entry, compile against HawCore >=1.3.24 for the shared stats types and reflected Consumer bridge, honour zero global ids on the local sink, and hint only certain mine ownership.'
     }
     Write-Host 'HOST_KILL_UNIFIED_SINK: PASS (static source + assembly reference check; the behaviour is asserted by the smoke suite)'
     Write-Host 'VERIFY: PASS'

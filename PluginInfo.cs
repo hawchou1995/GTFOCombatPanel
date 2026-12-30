@@ -497,5 +497,11 @@ internal static class PluginInfo
     // 1.19.98: when HawCore exposes its built-in single-death attribution, CombatPanel and KillFeed
     // share the host's one kill event. Legacy death hooks yield while that sink is live, and a client
     // with trusted host v8 kill rows never adds the same kill twice.
-    internal const string Version = "1.19.98";
+    // 1.19.99: the panel now compiles against HawCore's shared stats types and declares HawCore >=1.3.17.
+    // Closing the panel UI only closes the UI; the shared collection/ledger/Squad v8 exchange stays in HawCore.
+    // 1.19.101: a complete, self-consistent supply split (ammo and tool confirmed, recorded total equal to the
+    // kinds sum, medical recorded as 0) now shows the recorded medical 0; a withdrawn or missing medical fact
+    // still shows `?`. Display-only projection; the panel requires HawCore >=1.3.24 (1.3.23 lacks the new
+    // display API), the wire protocol is unchanged and teammates are not forced onto one version.
+    internal const string Version = "1.19.101";
 }

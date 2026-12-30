@@ -12,8 +12,8 @@ using UnityEngine;
 namespace HawChow.GTFOCombatPanel;
 
 [BepInPlugin(PluginInfo.Guid, PluginInfo.Name, PluginInfo.Version)]
-// Task 2: HawCore is optional; when present BepInEx orders its load before CombatPanel so the probe finds it.
-[BepInDependency(HawCoreLink.HawCorePluginGuid, BepInDependency.DependencyFlags.SoftDependency)]
+// Task 2: HawCore 是必需的共享采集/协议宿主；面板只保留薄 UI 并编译引用 HawCore.dll。
+[BepInDependency(HawCoreLink.HawCorePluginGuid, ">=1.3.24")]
 public sealed class Plugin : BasePlugin
 {
     internal static Plugin Instance;
@@ -196,12 +196,8 @@ public sealed class Plugin : BasePlugin
         if (_panelRunning) return;
         try
         {
-            if (_wasStopped && (string.IsNullOrEmpty(_pausedRun) || _pausedRun != CurrentRun()))
-                CombatTracker.ForgetPausedRun();
-            _wasStopped = false;
             InstallPanel();
             _panelRunning = true;
-            SquadNet.SetReceiving(true);
         }
         catch
         {
@@ -215,9 +211,6 @@ public sealed class Plugin : BasePlugin
         if (!_panelRunning && _panelHarmony == null && !ConfigWatcher.Watching) return;
         _panelRunning = false;
         _appliedLayoutSignature = null;
-        _pausedRun = CurrentRun();
-        _wasStopped = true;
-        SquadNet.SetReceiving(false);
         ConfigWatcher.Stop();
         if (PanelComponent != null)
         {
@@ -228,9 +221,8 @@ public sealed class Plugin : BasePlugin
         var harmony = _panelHarmony;
         _panelHarmony = null;
         if (harmony != null) harmony.UnpatchSelf();
+        // UI 关闭只撤 UI 自身：共享采集/账本/Squad v8 交换由 HawCore 生命周期持有，不停止、不清账、不重复注册。
         ResultsDisplay.Refresh(eGameStateName.Lobby);
-        EwcProjectileBridge.ResetExpedition();
-        EwcDamageBridge.Reset();
     }
 
     public override bool Unload()
@@ -248,24 +240,17 @@ public sealed class Plugin : BasePlugin
 
         // The scoring file has to be resolved before the watcher is armed, because the watcher watches it too.
         LoadScoringFile();
+        // 面板自己的辅助认定（含 scoring.json 自定义设置）同步给共享账本的角色标记；核心独立运行时仍用 .cfg 默认。
+        try { global::HawCore.CombatSharingHooks.SetSupportToolResolver(tool => IsSupportTool(tool)); } catch { }
         ResultsSaver.Initialize();
         ConfigWatcher.Watch(Config, ScoringPath);
         ApplyConfig();
         var harmony = _panelHarmony = new Harmony(PluginInfo.Guid);
 
         harmony.PatchAll();
-        // 1.19.41: the medical pack bracket is resolved by name, so an interop drift reports an unavailable
-        // metric instead of silently measuring something else. Installed after `PatchAll` so its own diagnostic
-        // line is the last word on what this build actually hooked.
-        PackApplicationPatches.Install(harmony);
-        // 1.19.73: the same treatment for the one edge that shows a pack charge spent on another machine. A
-        // missing target is one diagnostic line that says the medical figure stays unknown, never a failed load.
-        PackChargePatches.Install(harmony);
-        EwcProjectileBridge.EnsureInitialized();
+        // 共享采集/协议与医疗包括号、跨机充能补丁由 HawCore 唯一安装；面板只装自己程序集内的 UI 补丁。
         PanelComponent = AddComponent<PanelBehaviour>();
-        CombatSync.Register();
-        HawCore ??= HawCoreLink.Attach(HawCoreLink.Discover, PluginInfo.Version, (int)SyncProtocol.Version, message => Logger.LogInfo(message));
-        CombatTracker.HostKills.Attach(HawCore?.Consumer);
+        // 共享采集/协议由 HawCore 唯一持有；面板只装 UI 补丁与绘制组件。
         foreach (MethodBase method in harmony.GetPatchedMethods())
         {
             var info = Harmony.GetPatchInfo(method);

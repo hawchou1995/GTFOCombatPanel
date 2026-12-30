@@ -237,10 +237,32 @@ internal static class Release11935Scenarios
         check(patches.Contains("NoteUnsettledSeeds();") && patches.Contains("if (!(loss > 0)) return;"),
             "and the postfix calls it before the credit gate, because the seats it counts are the ones that credit nothing");
 
-        string supply = Code(File.ReadAllText(Path.Combine(root, "SupplyUse.cs")));
         string metrics = Code(File.ReadAllText(Path.Combine(root, "ImpactMetrics.cs")));
-        check(!supply.Contains("bool ammo") && !metrics.Contains("CreditSelfSupply(bool ammo)") && !metrics.Contains("SupplyPackKind.Tool)"),
-            "no one-bit overload is left to read `false` as a tool pack: a kind is named at the call site");
+        bool consumptionOk = true;
+        int consumptionSeen = 0;
+        foreach (System.Reflection.MethodInfo method in typeof(SupplyUse).GetMethods(
+            System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic
+            | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static))
+        {
+            if (method.Name != "RecordConsumption") continue;
+            consumptionSeen++;
+            System.Reflection.ParameterInfo[] parameters = method.GetParameters();
+            if (parameters.Length != 2 || parameters[0].ParameterType != typeof(ImpactCounters)
+                || parameters[1].ParameterType != typeof(SupplyPackKind)) consumptionOk = false;
+        }
+        bool creditOk = true;
+        int creditSeen = 0;
+        foreach (System.Reflection.MethodInfo method in typeof(ImpactCounters).GetMethods(
+            System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic
+            | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static))
+        {
+            if (method.Name != "CreditSelfSupply") continue;
+            creditSeen++;
+            System.Reflection.ParameterInfo[] parameters = method.GetParameters();
+            if (parameters.Length != 1 || parameters[0].ParameterType != typeof(SupplyPackKind)) creditOk = false;
+        }
+        check(consumptionSeen == 1 && consumptionOk && creditSeen == 1 && creditOk && !metrics.Contains("SupplyPackKind.Tool)"),
+            "no one-bit overload is left to read `false` as a tool pack: RecordConsumption and CreditSelfSupply take a named SupplyPackKind only, never a bool count");
         check(metrics.Contains("case SupplyPackKind.Medical:")
               && metrics.Contains("if (SelfMedicalUses < long.MaxValue) SelfMedicalUses++;")
               && metrics.Contains("SelfMedicalKnown = true;"),

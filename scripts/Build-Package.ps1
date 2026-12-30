@@ -3,6 +3,7 @@ param(
     [string]$DotnetExe = 'dotnet',
     [string]$GTFO_DIR = $env:GTFO_DIR,
     [string]$BuildOutputDirectory,
+    [string]$HawCoreDll,
     [switch]$DisableEwcBridge
 )
 
@@ -10,7 +11,7 @@ $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($BuildOutputDirectory)) { $BuildOutputDirectory = Join-Path $projectRoot 'bin\Release' }
 $BuildOutputDirectory = [IO.Path]::GetFullPath($BuildOutputDirectory)
-& (Join-Path $PSScriptRoot 'Verify.ps1') -DotnetExe $DotnetExe -GTFO_DIR $GTFO_DIR -BuildOutputDirectory $BuildOutputDirectory -DisableEwcBridge:$DisableEwcBridge
+& (Join-Path $PSScriptRoot 'Verify.ps1') -DotnetExe $DotnetExe -GTFO_DIR $GTFO_DIR -BuildOutputDirectory $BuildOutputDirectory -HawCoreDll $HawCoreDll -DisableEwcBridge:$DisableEwcBridge
 if ($LASTEXITCODE -ne 0) { throw "Verification failed with exit code $LASTEXITCODE" }
 
 # The scoring file this build creates on a fresh install. It is emitted by the smoke suite itself, so the
@@ -26,7 +27,7 @@ if (-not (Test-Path -LiteralPath $scoringJson -PathType Leaf)) { throw "Default 
 $packageSource = Join-Path $projectRoot 'Thunderstore'
 $pluginDll = Join-Path $BuildOutputDirectory 'GTFOCombatPanel.dll'
 $artifactDir = Join-Path $projectRoot 'artifacts'
-$packageVersion = (Get-Content (Join-Path $packageSource 'manifest.json') -Raw | ConvertFrom-Json).version_number
+$packageVersion = (Get-Content -LiteralPath (Join-Path $packageSource 'manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json).version_number
 $zipPath = Join-Path $artifactDir ("GTFOCombatPanel-" + $packageVersion + ".zip")
 $required = @(
     (Join-Path $packageSource 'manifest.json'),
@@ -77,9 +78,9 @@ try {
     $manifestEntry = $check.GetEntry('manifest.json')
     $reader = [IO.StreamReader]::new($manifestEntry.Open())
     try { $archiveManifest = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
-    $sourceManifest = Get-Content -Raw -LiteralPath (Join-Path $packageSource 'manifest.json') | ConvertFrom-Json
-    if ($archiveManifest.dependencies.Count -ne 2 -or $archiveManifest.dependencies[0] -ne $sourceManifest.dependencies[0] -or $archiveManifest.dependencies[1] -ne $sourceManifest.dependencies[1]) {
-        throw 'Archived manifest contains an unexpected dependency.'
+    $sourceManifest = Get-Content -Raw -LiteralPath (Join-Path $packageSource 'manifest.json') -Encoding UTF8 | ConvertFrom-Json
+    if ($archiveManifest.dependencies.Count -ne 2 -or $archiveManifest.dependencies[0] -ne 'BepInEx-BepInExPack_GTFO-3.2.4' -or $archiveManifest.dependencies[1] -ne 'HawChow-HawCore-1.3.25') {
+        throw 'Archived manifest must depend only on BepInEx-BepInExPack_GTFO-3.2.4 and HawChow-HawCore-1.3.25.'
     }
     $dllEntries = @($check.Entries | Where-Object { $_.FullName -match '\.dll$' })
     if ($dllEntries.Count -ne 1 -or $dllEntries[0].FullName -ne 'BepInEx/plugins/GTFOCombatPanel/GTFOCombatPanel.dll') {

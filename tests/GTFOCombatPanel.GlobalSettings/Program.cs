@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Security.Cryptography;
 using BepInEx.Configuration;
 using HawChow.GTFOCombatPanel;
 
@@ -17,10 +18,22 @@ using HawChow.GTFOCombatPanel;
 //   6. every production read/write of the plugin's settings goes through the resolved config (Plugin.Config,
 //      PersistToggle, PollHotReload, CombatSync), and every Bind precedes the disabled early return.
 // All HawCore work happens against a scratch root (HawSettings.UseRootForTests, internal, via reflection); the real
-// user profile directory (%USERPROFILE%/AppData/LocalLow/GTFO_HawCore) is never read or written.
+// user profile directory (%USERPROFILE%/AppData/LocalLow/GTFO_HawCore) is never written; only its CombatPanel.cfg
+// SHA256 is captured before/after to prove the real user config stays unchanged.
 string scratch = Environment.GetEnvironmentVariable("PI_SCRATCH_DIR") ?? Path.GetTempPath();
 string root = Path.Combine(scratch, "combatpanel-global-" + Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(root);
+
+// The real core assembly is loaded from the candidate build; all tests may only write under this scratch fixture.
+string realProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+if (string.IsNullOrWhiteSpace(realProfile)) realProfile = Environment.GetEnvironmentVariable("USERPROFILE") ?? string.Empty;
+string realUserConfigPath = Path.Combine(realProfile, "AppData", "LocalLow", "GTFO_HawCore", "CombatPanel.cfg");
+string RealUserConfigHash()
+{
+    if (string.IsNullOrWhiteSpace(realProfile) || !File.Exists(realUserConfigPath)) return "<absent>";
+    return Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(realUserConfigPath)));
+}
+string realUserConfigBefore = RealUserConfigHash();
 
 int assertions = 0;
 void Check(bool ok, string label)
@@ -83,13 +96,59 @@ Check(File.ReadAllText(legacyPathA) == legacyTextA, "no HawCore: the legacy prof
 string gtfo = Assembly.GetExecutingAssembly().GetCustomAttributes<AssemblyMetadataAttribute>()
     .FirstOrDefault(a => a.Key == "GTFO_DIR")?.Value;
 if (string.IsNullOrWhiteSpace(gtfo)) gtfo = Environment.GetEnvironmentVariable("GTFO_DIR");
-string hawDll = string.IsNullOrWhiteSpace(gtfo) ? null : Path.Combine(gtfo, "BepInEx", "plugins", "HawChow-HawCore", "HawCore", "HawCore.dll");
+string hawDll = Environment.GetEnvironmentVariable("HAWCORE_DLL");
+if (string.IsNullOrWhiteSpace(hawDll) && !string.IsNullOrWhiteSpace(gtfo))
+    hawDll = Path.Combine(gtfo, "BepInEx", "plugins", "HawChow-HawCore", "HawCore", "HawCore.dll");
+if (string.IsNullOrWhiteSpace(hawDll))
+    throw new InvalidOperationException("FAIL: HAWCORE_DLL is not set and GTFO_DIR has no installed HawChow-HawCore for the real-core GlobalSettings scenarios.");
+hawDll = Path.GetFullPath(hawDll);
 if (!File.Exists(hawDll))
+    throw new FileNotFoundException("FAIL: the specified HawCore.dll is missing: " + hawDll, hawDll);
+string bepCoreDir = string.IsNullOrWhiteSpace(gtfo) ? null : Path.Combine(gtfo, "BepInEx", "core");
+if (string.IsNullOrWhiteSpace(bepCoreDir) || !Directory.Exists(bepCoreDir))
+    throw new DirectoryNotFoundException("FAIL: GTFO_DIR/BepInEx/core is required to load BepInEx core dependencies for HawCore: " + bepCoreDir);
+string[] probeDirs = new[]
 {
-    Console.WriteLine("SKIP: HawCore.dll not present at " + hawDll + "; HawCore global-setting scenarios were not run.");
-    Console.WriteLine($"PASS: {assertions} global-settings assertions");
-    return;
+    bepCoreDir,
+    Path.Combine(gtfo, "BepInEx", "interop"),
+    Path.Combine(gtfo, "dotnet"),
+    gtfo
+};
+AppDomain.CurrentDomain.AssemblyResolve += (_, eventArgs) =>
+{
+    string simpleName = new AssemblyName(eventArgs.Name).Name;
+    if (string.IsNullOrWhiteSpace(simpleName)) return null;
+    foreach (string dir in probeDirs)
+    {
+        string candidate = Path.Combine(dir, simpleName + ".dll");
+        if (File.Exists(candidate)) return Assembly.LoadFrom(candidate);
+    }
+    return null;
+};
+string[] coreDlls = Directory.GetFiles(bepCoreDir, "*.dll").OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToArray();
+int managedCore = 0, loadedCore = 0;
+foreach (string dependency in coreDlls)
+{
+    if (string.Equals(Path.GetFileName(dependency), "dobby.dll", StringComparison.OrdinalIgnoreCase)) continue;
+    managedCore++;
+    string simpleName = Path.GetFileNameWithoutExtension(dependency);
+    if (AppDomain.CurrentDomain.GetAssemblies().Any(a => string.Equals(a.GetName().Name, simpleName, StringComparison.OrdinalIgnoreCase)))
+    {
+        loadedCore++;
+        continue;
+    }
+    try
+    {
+        Assembly.LoadFrom(dependency);
+        loadedCore++;
+    }
+    catch (Exception error)
+    {
+        throw new InvalidOperationException("FAIL: could not load BepInEx core dependency " + dependency + ": " + error.Message, error);
+    }
 }
+Check(managedCore > 0 && loadedCore == managedCore,
+    $"real HawCore: loaded all {managedCore} managed BepInEx core dependencies from {bepCoreDir}");
 
 Assembly hawAssembly = Assembly.LoadFrom(hawDll);
 Type hawSettings = hawAssembly.GetType("HawCore.HawSettings", false);
@@ -102,15 +161,32 @@ Check(useRoot != null && resetForTests != null && hawPoll != null, "real HawCore
 MethodInfo registerMethod = hawSettings.GetMethod("Register", BindingFlags.Public | BindingFlags.Static, null,
     new[] { typeof(string), typeof(string), typeof(string), typeof(string), typeof(bool), typeof(bool) }, null);
 Check(registerMethod != null, "real HawCore.HawSettings.Register(string,string,string,string,bool,bool) has the expected public signature");
+PropertyInfo rootProperty = hawSettings.GetProperty("Root", BindingFlags.Public | BindingFlags.Static);
+Check(rootProperty != null, "real HawCore.HawSettings.Root is readable for scratch-root isolation checks");
 
-void ResetHawCore() => resetForTests.Invoke(null, null);
+void CheckIsolatedRoot(string expected, string label)
+{
+    string actual = rootProperty?.GetValue(null) as string;
+    bool inside = !string.IsNullOrWhiteSpace(actual) &&
+        Path.GetFullPath(actual).StartsWith(Path.GetFullPath(root) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    Check(inside && SamePath(actual, expected), label);
+}
+string IsolateRoot(string name)
+{
+    string target = Path.GetFullPath(Path.Combine(root, name));
+    if (!target.StartsWith(Path.GetFullPath(root) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        throw new InvalidOperationException("Test directory escaped the fixture root");
+    resetForTests.Invoke(null, null);
+    useRoot.Invoke(null, new object[] { target });
+    CheckIsolatedRoot(target, "isolation: ResetForTests followed immediately by UseRootForTests pins HawSettings.Root under the fixture (" + name + ")");
+    Directory.CreateDirectory(target);
+    return target;
+}
 
 // ---------------------------------------------------------------------------------------------
 // 2. Profile A: legacy cfg only -> first global run copies it to <Root>/CombatPanel.cfg.
 // ---------------------------------------------------------------------------------------------
-ResetHawCore();
-string rootA = Path.Combine(root, "haw-A");
-useRoot.Invoke(null, new object[] { rootA });
+string rootA = IsolateRoot("haw-A");
 string legacyPathA2 = WriteLegacy("profileA2", LegacyTextA);
 string legacyTextA2 = File.ReadAllText(legacyPathA2);
 var originalA2 = new ConfigFile(legacyPathA2, false);
@@ -134,15 +210,13 @@ Check(!File.Exists(Path.Combine(rootA, "HawChow.GTFOCombatPanel.cfg")), "A: no s
 // ---------------------------------------------------------------------------------------------
 // 3. Profile B: a global CombatPanel.cfg already exists -> its values win.
 // ---------------------------------------------------------------------------------------------
-ResetHawCore();
-string rootB = Path.Combine(root, "haw-B");
+string rootB = IsolateRoot("haw-B");
 Directory.CreateDirectory(rootB);
 string globalPathB = Path.Combine(rootB, "CombatPanel.cfg");
 string globalTextB = "[模组管理]\n\n启用模组 = true\n\n[General]\n\nLanguage = zh\n\n[Panel]\n\nShowPanel = true\n";
 File.WriteAllText(globalPathB, globalTextB);
 string legacyPathB = WriteLegacy("profileB", "[General]\n\nLanguage = en\n\n[Panel]\n\nShowPanel = false\n");
 string legacyTextB = File.ReadAllText(legacyPathB);
-useRoot.Invoke(null, new object[] { rootB });
 var originalB = new ConfigFile(legacyPathB, false);
 bool activeB;
 ConfigFile resolvedB = PanelGlobalSettings.Resolve(originalB, null, out activeB);
@@ -158,14 +232,12 @@ Check(resolvedBAgain.Bind("General", "Language", "zh", "lang").Value == "zh", "B
 // ---------------------------------------------------------------------------------------------
 // 4. Disabled module: 启用模组=false -> inactive, but the global settings stay editable.
 // ---------------------------------------------------------------------------------------------
-ResetHawCore();
-string rootC = Path.Combine(root, "haw-C");
+string rootC = IsolateRoot("haw-C");
 Directory.CreateDirectory(rootC);
 string globalPathC = Path.Combine(rootC, "CombatPanel.cfg");
 File.WriteAllText(globalPathC, "[模组管理]\n\n启用模组 = false\n");
 string legacyPathC = WriteLegacy("profileC", "[General]\n\nLanguage = en\n");
 string legacyTextC = File.ReadAllText(legacyPathC);
-useRoot.Invoke(null, new object[] { rootC });
 var originalC = new ConfigFile(legacyPathC, false);
 bool activeC;
 ConfigFile resolvedC = PanelGlobalSettings.Resolve(originalC, null, out activeC);
@@ -185,9 +257,7 @@ Check(resolvedC.Bind("General", "Language", "zh", "lang").Value == "en", "C: the
 // ---------------------------------------------------------------------------------------------
 // 5. Hot reload / save on the global cfg (production ConfigWatcher + HawCore's poller).
 // ---------------------------------------------------------------------------------------------
-ResetHawCore();
-string rootD = Path.Combine(root, "haw-D");
-useRoot.Invoke(null, new object[] { rootD });
+string rootD = IsolateRoot("haw-D");
 string legacyPathD = WriteLegacy("profileD", "");
 var originalD = new ConfigFile(legacyPathD, false);
 bool activeD;
@@ -330,6 +400,82 @@ Check(layoutSignatureAt >= 0 && layoutCheckAt > layoutSignatureAt && layoutInval
     "F8: ApplyConfig guards layout/board invalidation with the non-visibility config signature (a visibility-only reload echo must not re-anchor)");
 
 HotToggleChecks.Run(Check, root, hawSettings, useRoot, resetForTests, hawPoll);
+
+// ---------------------------------------------------------------------------------------------
+// 7. Real HawCore loaded: a missing/unwritable global config path falls back to the original config.
+// ---------------------------------------------------------------------------------------------
+string blockedRoot = Path.GetFullPath(Path.Combine(root, "haw-blocked-root"));
+File.WriteAllText(blockedRoot, "not a directory");
+resetForTests.Invoke(null, null);
+useRoot.Invoke(null, new object[] { blockedRoot });
+CheckIsolatedRoot(blockedRoot, "isolation: ResetForTests followed immediately by UseRootForTests pins HawSettings.Root for the fallback scenario");
+string legacyFallback = WriteLegacy("profileFallback", "[General]\n\nLanguage = en\n");
+var originalFallback = new ConfigFile(legacyFallback, false);
+bool activeFallback;
+ConfigFile resolvedFallback = PanelGlobalSettings.Resolve(originalFallback, null, out activeFallback);
+Check(ReferenceEquals(resolvedFallback, originalFallback) && activeFallback && ReferenceEquals(PanelGlobalSettings.Current, originalFallback),
+    "fallback: with real HawCore loaded, a missing/unwritable global config falls back to the original plugin ConfigFile");
+
+// ---------------------------------------------------------------------------------------------
+// 8. Real new core module: the core registrar's CombatPanel module is reused, never duplicated;
+//    disabling the panel module must not stop HawCore's background sharing runtime.
+// ---------------------------------------------------------------------------------------------
+string rootCore = IsolateRoot("haw-core-module");
+Type registrarType = hawAssembly.GetType("HawCore.CombatSharingRegistrar", false);
+MethodInfo registrarRegister = registrarType?.GetMethod("Register", BindingFlags.Public | BindingFlags.Instance);
+object registrar = registrarType == null || registrarRegister == null ? null : Activator.CreateInstance(registrarType);
+registrarRegister?.Invoke(registrar, null);
+object[] CoreModules() => hawSettings.GetProperty("Modules", BindingFlags.Public | BindingFlags.Static)?.GetValue(null) is System.Collections.IEnumerable e
+    ? e.Cast<object>().ToArray()
+    : Array.Empty<object>();
+string ModuleIdOf(object module) => module?.GetType().GetProperty("Id", BindingFlags.Public | BindingFlags.Instance)?.GetValue(module) as string;
+object[] modulesAfterCore = CoreModules();
+object[] corePanels = modulesAfterCore.Where(m => ModuleIdOf(m) == PanelGlobalSettings.ModuleId).ToArray();
+Check(registrarType != null && registrarRegister != null && corePanels.Length == 1,
+    "real core module: CombatSharingRegistrar creates exactly one CombatPanel module in the isolated root");
+object coreModule = corePanels.FirstOrDefault();
+string legacyCore = WriteLegacy("profileCore", "[General]\n\nLanguage = en\n");
+var originalCore = new ConfigFile(legacyCore, false);
+bool activeCore;
+ConfigFile resolvedCore = PanelGlobalSettings.Resolve(originalCore, null, out activeCore);
+object[] panelsAfterResolve = CoreModules().Where(m => ModuleIdOf(m) == PanelGlobalSettings.ModuleId).ToArray();
+object boundModule = PanelGlobalSettings.ModuleForDiagnostics;
+Check(panelsAfterResolve.Length == 1 && ReferenceEquals(boundModule, coreModule)
+      && ReferenceEquals(resolvedCore, coreModule?.GetType().GetProperty("Config", BindingFlags.Public | BindingFlags.Instance)?.GetValue(coreModule))
+      && activeCore && SamePath(resolvedCore.ConfigFilePath, Path.Combine(rootCore, "CombatPanel.cfg")),
+    "real core module: PanelGlobalSettings.Resolve binds the core registrar's existing CombatPanel module/config without creating a duplicate");
+
+Type sharingRuntime = hawAssembly.GetType("HawCore.CombatSharingRuntime", false);
+MethodInfo setActive = sharingRuntime?.GetMethod("SetActiveForTests", BindingFlags.NonPublic | BindingFlags.Static);
+PropertyInfo runtimeModule = sharingRuntime?.GetProperty("Module", BindingFlags.NonPublic | BindingFlags.Static);
+Type contributions = hawAssembly.GetType("HawCore.CombatContributions", false);
+PropertyInfo available = contributions?.GetProperty("Available", BindingFlags.Public | BindingFlags.Static);
+Check(setActive != null && available != null && coreModule != null,
+    "background: real core exposes SetActiveForTests, the bound module and CombatContributions.Available");
+if (coreModule != null && setActive != null && available != null)
+{
+    try
+    {
+        setActive.Invoke(null, new object[] { true });
+        bool activeBeforeDisable = (bool)available.GetValue(null);
+        PropertyInfo enabledProp = coreModule.GetType().GetProperty("Enabled", BindingFlags.Public | BindingFlags.Instance);
+        PropertyInfo activeProp = coreModule.GetType().GetProperty("Active", BindingFlags.Public | BindingFlags.Instance);
+        enabledProp.SetValue(coreModule, false);
+        Check(activeBeforeDisable && !(bool)activeProp.GetValue(coreModule),
+            "background: disabling the CombatPanel module turns only the panel module state off");
+        Check((bool)available.GetValue(null) && ReferenceEquals(runtimeModule?.GetValue(null), coreModule),
+            "background: the panel-off switch leaves core CombatSharingRuntime.Active and its module binding untouched");
+        enabledProp.SetValue(coreModule, true);
+    }
+    finally
+    {
+        setActive.Invoke(null, new object[] { false });
+    }
+}
+
+string realUserConfigAfter = RealUserConfigHash();
+Check(realUserConfigAfter == realUserConfigBefore,
+    "isolation: the real user GTFO_HawCore/CombatPanel.cfg SHA256 is unchanged before/after the tests (" + realUserConfigAfter + ")");
 
 Console.WriteLine($"PASS: {assertions} global-settings assertions; fixture retained at {root}");
 

@@ -11,10 +11,17 @@
     <OutputPath>bin\$(Configuration)\</OutputPath>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <GTFO_DIR Condition="'$(GTFO_DIR)' == ''">C:\Program Files (x86)\Steam\steamapps\common\GTFO</GTFO_DIR>
+    <HawCoreDll Condition="'$(HawCoreDll)' == ''">$(MSBuildThisFileDirectory)..\core\HawCore\bin\Release\net6.0\HawCore.dll</HawCoreDll>
     <!-- EWC projectile events bind at runtime; every profile uses the same dependency-free build. -->
   </PropertyGroup>
   <ItemGroup>
-    <Compile Remove="tests/**/*.cs;Thunderstore/**/*.cs" />
+    <!-- 共享采集/协议源码由 HawCore.csproj 的 Modules/CombatSharing/CombatSharing.targets 同一份链接编译；
+         面板只保留 UI/存档并编译引用 HawCore.dll（薄 UI）。 -->
+    <Compile Remove="tests/**/*.cs;Thunderstore/**/*.cs;AccuracyPatches.cs;BlinkCompletionLedger.cs;CombatMerge.cs;CombatStats.cs;CombatSync.cs;CombatTracker.cs;DamagePatches.cs;DisinfectionBracket.cs;EnemyDeathLedger.cs;EwcBridge.cs;EwcDamageBridge.cs;EwcProjectileBridge.cs;EwcReconcile.cs;ExpeditionMetadata.cs;FriendlyFireAttributionLedger.cs;HandshakePolicy.cs;HealthLossLedger.cs;HealthLossPatches.cs;HostKillSync.cs;ImpactMetrics.cs;ImpactPatches.cs;Localization.cs;MedicalCoverage.cs;MedicalPackEvidence.cs;MedicalReceipts.cs;OptionalDamageEvents.cs;OptionalProjectileEvents.cs;PackApplication.cs;PackApplicationPatches.cs;PenetrationReport.cs;ProjectileAccuracyLedger.cs;RemoteScanPatches.cs;ReviveAttributionLedger.cs;RundownKeyResolver.cs;ScanPatches.cs;ScanRoundEstimates.cs;ScanSession.cs;ScanTagLedger.cs;ScannerCooldown.cs;ScoutSleepPolicy.cs;SentryShotLedger.cs;SettlementRows.cs;SquadCapability.cs;SquadDiagnostics.cs;SquadExchange.cs;SquadNet.cs;SquadPackets.cs;SquadSpawns.cs;SupplyEfficiency.cs;SupplyGiverPatches.cs;SupplyPatches.cs;SupplyTracker.cs;SupplyUse.cs;SyncLogPolicy.cs;SyncProtocol.cs;ToolImpactLedger.cs;ToolPatches.cs;ToolStatsTracker.cs;" />
+    <Reference Include="HawCore">
+      <HintPath>$(HawCoreDll)</HintPath>
+      <Private>false</Private>
+    </Reference>
     <_GTFOAssembly Include="$(GTFO_DIR)\BepInEx\core\*.dll" Exclude="$(GTFO_DIR)\BepInEx\core\dobby.dll" />
     <_GTFOAssembly Include="$(GTFO_DIR)\BepInEx\interop\*.dll" />
     <Reference Include="@(_GTFOAssembly)">

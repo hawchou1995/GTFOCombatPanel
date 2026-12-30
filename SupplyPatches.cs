@@ -124,3 +124,32 @@ internal static class PackChargePatches
         catch (Exception error) { SupplyTracker.NoteDiagnostic("pack-charge-sync", error); }
     }
 }
+
+// 1.19.20: run-edge proof that both slots of the ReceiveAddHealth hook are registered on the native heal callback.
+// Called once from `SupplyTracker.VerifyAmmoToolHooks` (never on a frame): the host's independent no-medical
+// negative proof is only allowed while the heal entry point it relies on is actually observed.
+internal static class SupplyMedicalHookProbe
+{
+    internal static bool Installed()
+    {
+        try
+        {
+            System.Reflection.MethodInfo info = AccessTools.Method(typeof(Dam_PlayerDamageBase), nameof(Dam_PlayerDamageBase.ReceiveAddHealth));
+            Patches patches = info != null ? Harmony.GetPatchInfo(info) : null;
+            if (patches == null) return false;
+            return Contains(patches.Prefixes, "Prefix") && Contains(patches.Postfixes, "Postfix");
+        }
+        catch (Exception) { return false; }
+    }
+
+    private static bool Contains(System.Collections.Generic.IReadOnlyList<Patch> entries, string method)
+    {
+        if (entries == null) return false;
+        for (int index = 0; index < entries.Count; index++)
+        {
+            System.Reflection.MethodInfo info = entries[index]?.PatchMethod;
+            if (info != null && info.DeclaringType == typeof(SupplyMedicalReceiverPatch) && info.Name == method) return true;
+        }
+        return false;
+    }
+}

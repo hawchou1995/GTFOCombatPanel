@@ -24,7 +24,7 @@ namespace HawChow.GTFOCombatPanel.SupplyTests;
 //   * `SupplyTracker.CaptureHealth` calls the guard, and `CompleteHealth` reads `HealthChange.Disinfection` *before*
 //     any call that could record a use - so a heal inside a give cannot reach the average.
 //
-// Driven by `PANEL_DLL` (Verify.ps1 points it at the DLL it just built). Without it, or without the profile's
+// Driven by `HAWCORE_DLL` (Verify.ps1 points it at the built shared HawCore.dll). Without it, or without the profile's
 // Mono.Cecil, the scenario says so and skips, exactly like the interop signature scenario without `GTFO_DIR`.
 internal static class DisinfectionWiringScenarios
 {
@@ -39,11 +39,11 @@ internal static class DisinfectionWiringScenarios
         _check = check;
         try
         {
-            string panel = Environment.GetEnvironmentVariable("PANEL_DLL");
+            string hawcore = Environment.GetEnvironmentVariable("HAWCORE_DLL");
             string gtfo = Environment.GetEnvironmentVariable("GTFO_DIR");
-            if (string.IsNullOrWhiteSpace(panel) || !File.Exists(panel))
+            if (string.IsNullOrWhiteSpace(hawcore) || !File.Exists(hawcore))
             {
-                Console.WriteLine("DISINFECTION_WIRING: SKIP PANEL_DLL is not set to a built GTFOCombatPanel.dll; the shipped "
+                Console.WriteLine("DISINFECTION_WIRING: SKIP HAWCORE_DLL is not set to a built HawCore.dll; the shipped "
                     + "BeginDisinfection/EndDisinfection bodies are only pinned by the source shape");
                 return;
             }
@@ -56,7 +56,7 @@ internal static class DisinfectionWiringScenarios
             }
 
             object module;
-            try { module = ReadModule(cecil, panel); }
+            try { module = ReadModule(cecil, hawcore); }
             catch (Exception error)
             {
                 Console.WriteLine("DISINFECTION_WIRING: SKIP the candidate DLL could not be read: " + error.Message);
@@ -70,7 +70,7 @@ internal static class DisinfectionWiringScenarios
             BeginDisinfectionReadsTheReceiverAndNothingElse(types);
             TheInstalledSlotsAreTheBracket(types);
             TheHealerIsStillGuarded(types);
-            Console.WriteLine("DISINFECTION_WIRING: PASS " + panel
+            Console.WriteLine("DISINFECTION_WIRING: PASS " + hawcore
                 + "; EndDisinfection calls whitelisted (Release + diagnostics only), BeginDisinfection whitelisted, "
                 + "the two installed slots still bound to PlayerAgent.GiveDisinfection, CaptureHealth still asks the guard "
                 + "and CompleteHealth leaves before any Record/AddChange");

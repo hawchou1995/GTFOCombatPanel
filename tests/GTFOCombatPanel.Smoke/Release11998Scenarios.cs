@@ -359,7 +359,7 @@ internal static partial class Program
         Check(!tracker.Contains("HostKills.Hint(enemy, attackerLookup"),
             "the 3-second recent-attack lookup is never hinted as host authority");
         Check(ProductionText("HawCoreLink.cs").Contains("HawCorePluginType"),
-            "the bridge must reuse the reflected HawCore Consumer without a compile-time reference");
+            "the bridge must reuse the reflected HawCore Consumer for hot-swappable host kill attribution");
     }
 
     private static void Release11998VersionCarriers()
@@ -369,12 +369,12 @@ internal static partial class Program
         int at = info.IndexOf(carrier, StringComparison.Ordinal);
         string version = at < 0 ? string.Empty
             : info.Substring(at + carrier.Length, info.IndexOf('"', at + carrier.Length) - at - carrier.Length);
-        Check(version == "1.19.98", "this release's carrier is its own patch number: " + version);
-        Check(ProductionText(Path.Combine("Thunderstore", "manifest.json")).Contains("\"version_number\": \"1.19.98\""),
-            "Thunderstore manifest must be 1.19.98");
-        Check(ProductionText(Path.Combine("Thunderstore", "CHANGELOG.md")).Contains("## 1.19.98"),
-            "changelog must document 1.19.98");
-        Check(ProductionText("README.md").Contains("源码版本为 **1.19.98**"),
-            "README must document 1.19.98");
+        Check(version == "1.19.101", "this release's carrier is its own patch number: " + version);
+        Check(ProductionText(Path.Combine("Thunderstore", "manifest.json")).Contains("\"version_number\": \"1.19.101\""),
+            "Thunderstore manifest must be 1.19.101");
+        Check(ProductionText(Path.Combine("Thunderstore", "CHANGELOG.md")).Contains("## 1.19.101"),
+            "changelog must document 1.19.101");
+        Check(ProductionText("README.md").Contains("源码版本为 **1.19.101**"),
+            "README must document 1.19.101");
     }
 }

@@ -26,7 +26,11 @@ public enum SquadPacketKind
     PenetrationReport,
     // A packet of ours whose kind this build does not know (a newer build's extension). It is consumed, never handed
     // to the game, and never read as anything.
-    Unknown
+    Unknown,
+    // 1.20 (supply evidence): one player's small self-checking supply report, in its own packet beside the rows (see
+    // `SupplyEvidence` and `SyncProtocol.KindSupplyEvidence`). Declared after `Unknown` so every existing enum value
+    // keeps its number; the internal kind stays separate from wire kind 7.
+    SupplyEvidence
 }
 
 // One decoded squad packet.
@@ -45,37 +49,46 @@ public readonly struct SquadPacket
     public readonly ScanRoundEstimate ScanEstimate;
     // 1.19.80: set only for `PenetrationReport`; zero everywhere else.
     public readonly PenetrationReport Penetration;
+    // 1.20: set only for `SupplyEvidence`; zero everywhere else.
+    public readonly SupplyEvidence Evidence;
 
     internal SquadPacket(SquadPacketKind kind, ulong sender, uint generation, uint version, in SyncSnapshot snapshot)
     {
         Kind = kind; Sender = sender; Generation = generation; Version = version; Snapshot = snapshot; Kinds = default;
-        Receipt = default; ScanEstimate = default; Penetration = default;
+        Receipt = default; ScanEstimate = default; Penetration = default; Evidence = default;
     }
 
     internal SquadPacket(SquadPacketKind kind, ulong sender, uint generation, uint version, in SyncSnapshot snapshot, in SyncProtocol.SupplyKinds kinds)
     {
         Kind = kind; Sender = sender; Generation = generation; Version = version; Snapshot = snapshot; Kinds = kinds;
-        Receipt = default; ScanEstimate = default; Penetration = default;
+        Receipt = default; ScanEstimate = default; Penetration = default; Evidence = default;
     }
     // The receipt body comes first so this overload can never be confused with the snapshot one by a `default` argument.
     internal SquadPacket(in MedicalReceipt receipt, SquadPacketKind kind, ulong sender, uint generation, uint version)
     {
         Kind = kind; Sender = sender; Generation = generation; Version = version; Snapshot = default; Kinds = default;
-        Receipt = receipt; ScanEstimate = default; Penetration = default;
+        Receipt = receipt; ScanEstimate = default; Penetration = default; Evidence = default;
     }
 
     // The grouping body comes first for the same reason the receipt's does: a `default` argument can never pick it.
     internal SquadPacket(in ScanRoundEstimate estimate, SquadPacketKind kind, ulong sender, uint generation, uint version)
     {
         Kind = kind; Sender = sender; Generation = generation; Version = version; Snapshot = default; Kinds = default;
-        Receipt = default; ScanEstimate = estimate; Penetration = default;
+        Receipt = default; ScanEstimate = estimate; Penetration = default; Evidence = default;
     }
     // 1.19.80: the pair body comes first for the same reason the receipt's and the grouping's do: a `default` argument
     // can never pick this overload.
     internal SquadPacket(in PenetrationReport report, SquadPacketKind kind, ulong sender, uint generation, uint version)
     {
         Kind = kind; Sender = sender; Generation = generation; Version = version; Snapshot = default; Kinds = default;
-        Receipt = default; ScanEstimate = default; Penetration = report;
+        Receipt = default; ScanEstimate = default; Penetration = report; Evidence = default;
+    }
+    // 1.20: the evidence body comes first for the same reason as the other bodies, so a `default` argument can never
+    // pick this overload.
+    internal SquadPacket(in SupplyEvidence evidence, SquadPacketKind kind, ulong sender, uint generation, uint version)
+    {
+        Kind = kind; Sender = sender; Generation = generation; Version = version; Snapshot = default; Kinds = default;
+        Receipt = default; ScanEstimate = default; Penetration = default; Evidence = evidence;
     }
 
     public bool IsOurs { get { return Kind != SquadPacketKind.Foreign; } }
@@ -114,6 +127,8 @@ public static class SquadPackets
     // 1.19.80: `ulong owner + long hits + long pellets + uint run + byte observed`, one packet of its own (see
     // `SyncProtocol.PenetrationReportSize`).
     public static int PenetrationReportBytes { get { return HeaderBytes + SyncProtocol.PenetrationReportSize; } }
+    // 1.20: fixed 34-byte supply evidence body (see `SupplyEvidence`), one packet of its own.
+    public static int SupplyEvidenceBytes { get { return HeaderBytes + SyncProtocol.SupplyEvidenceSize; } }
 
     public static byte[] Hello(ulong sender, uint generation, uint version)
     {
@@ -174,6 +189,18 @@ public static class SquadPackets
         byte[] body = SyncProtocol.EncodePenetrationReport(report);
         var packet = new byte[HeaderBytes + body.Length];
         WriteHeader(packet, SyncProtocol.KindPenetrationReport, generation, version);
+        Buffer.BlockCopy(body, 0, packet, HeaderBytes, body.Length);
+        return packet;
+    }
+    // 1.20: one small supply evidence report, one packet beside the rows. Same envelope, key, magic and protocol
+    // version - a peer that knows kinds 1..6 reads the header, answers `Unknown` and consumes it. Fail closed: an
+    // unusable body or a header generation different from SenderRun builds nothing (null) and never reaches the wire.
+    public static byte[] SupplyEvidencePacket(in SupplyEvidence evidence, uint generation, uint version)
+    {
+        if (!evidence.IsUsable || generation != evidence.SenderRun) return null;
+        byte[] body = SyncProtocol.EncodeSupplyEvidence(evidence);
+        var packet = new byte[HeaderBytes + body.Length];
+        WriteHeader(packet, SyncProtocol.KindSupplyEvidence, generation, version);
         Buffer.BlockCopy(body, 0, packet, HeaderBytes, body.Length);
         return packet;
     }
@@ -244,6 +271,15 @@ public static class SquadPackets
                 return SyncProtocol.DecodePenetrationReport(buffer, HeaderBytes, length - HeaderBytes, out PenetrationReport pair)
                     ? new SquadPacket(pair, SquadPacketKind.PenetrationReport, 0, generation, protocol)
                     : new SquadPacket(SquadPacketKind.Malformed, 0, generation, protocol, default);
+            case SyncProtocol.KindSupplyEvidence:
+                // The same exact-length and self-checking rule as kinds 3-6, plus the header generation must equal the
+                // payload's SenderRun: a relayed or re-stamped packet is refused as Malformed and consumed either way.
+                if (length - HeaderBytes != SyncProtocol.SupplyEvidenceSize)
+                    return new SquadPacket(SquadPacketKind.Malformed, 0, generation, protocol, default);
+                if (!SyncProtocol.DecodeSupplyEvidence(buffer, HeaderBytes, length - HeaderBytes, out SupplyEvidence evidence)
+                    || evidence.SenderRun != generation)
+                    return new SquadPacket(SquadPacketKind.Malformed, 0, generation, protocol, default);
+                return new SquadPacket(evidence, SquadPacketKind.SupplyEvidence, 0, generation, protocol);
             default:
                 return new SquadPacket(SquadPacketKind.Unknown, 0, generation, protocol, default);
         }
@@ -288,6 +324,8 @@ public static class SquadPackets
             case SyncProtocol.KindScanRoundEstimate: framed = ScanRoundEstimateBytes; break;
             // 1.19.80: one player's own penetration pair, framed by its own kind for the same reason.
             case SyncProtocol.KindPenetrationReport: framed = PenetrationReportBytes; break;
+            // 1.20: supply evidence is framed by its own kind and length for the same reason.
+            case SyncProtocol.KindSupplyEvidence: framed = SupplyEvidenceBytes; break;
             default: return 0;
         }
         return available >= framed ? framed : 0;

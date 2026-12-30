@@ -367,6 +367,18 @@ public static class CombatMerge
     }
 }
 
+// Explicit, side-effect-free view of the owning exchange's handshake for the cache. It answers only what
+// the cache needs to decide whether a sender's handshake note belongs to this local run and which host
+// row is current; a cache constructed without it keeps the released behaviour unchanged.
+internal enum SnapshotAuthority { Unknown, LocalHost, RemoteHost }
+
+internal interface ISnapshotCacheContext
+{
+    uint Epoch { get; }
+    bool TrySenderNote(ulong sender, out uint highest, out uint epoch);
+    SnapshotAuthority Authority(out ulong host, out uint hostRun);
+}
+
 // The raw snapshots this machine has received, kept apart from the capture store. Nothing here is ever
 // added to the ledger; a projection reads it and that is all. Two machines can describe the same player -
 // the host, which applied the blow, and the player's own machine, which fired the ray - so a second
@@ -387,6 +399,34 @@ public sealed class SnapshotCache
         public bool HasHost, HasPeer;
     }
     private readonly Dictionary<ulong, Row> _rows = new Dictionary<ulong, Row>();
+    private readonly ISnapshotCacheContext _context;
+    // Cross-run same-number peers are supply evidence only: never a peer row, so Compose, accuracy,
+    // damage and every other statistic stay on the current host's confirmed record.
+    private struct LegacySupplyEvidence
+    {
+        public uint Total, Ammo, SenderGeneration;
+        public ulong Host;
+        public uint HostRun;
+    }
+    private readonly Dictionary<ulong, LegacySupplyEvidence> _legacySupply = new Dictionary<ulong, LegacySupplyEvidence>();
+    // Retired splits are kept per owner and local epoch: only the run being confirmed and the immediately
+    // preceding run are needed, and one player's history can never crowd another's out. Each bucket is
+    // bounded; overflow fails closed for that owner's legacy split only, never for the team or process.
+    private struct RetiredKinds { public uint Tool, Medical; public bool Ambiguous; }
+    private sealed class RetiredOwner
+    {
+        public uint Epoch, PreviousEpoch;
+        public Dictionary<(uint Total, uint Ammo), RetiredKinds> Current =
+            new Dictionary<(uint Total, uint Ammo), RetiredKinds>();
+        public Dictionary<(uint Total, uint Ammo), RetiredKinds> Previous =
+            new Dictionary<(uint Total, uint Ammo), RetiredKinds>();
+        public bool CurrentOverflow, PreviousOverflow;
+    }
+    internal const int RetiredPairsPerOwnerEpoch = 128;
+    internal const int RetiredOwnerLimit = 16;
+    private readonly Dictionary<ulong, RetiredOwner> _retired = new Dictionary<ulong, RetiredOwner>();
+    public SnapshotCache() { }
+    internal SnapshotCache(ISnapshotCacheContext context) { _context = context; }
     // Separate display witness: a current host's own paired positive medical claim, not the owner's
     // consumption pair. Keep it independent from _kinds, whose owner's block may replace a relay.
     private struct HostMedicalRow
@@ -422,6 +462,14 @@ public sealed class SnapshotCache
     internal bool Store(ulong owner, uint generation, in SyncSnapshot snapshot, bool fromHost, bool recovered, ulong sender)
     {
         if (owner == 0UL) return false;
+        if (!fromHost && IsStaleSameNumber(sender, out uint highest, out uint senderEpoch, out uint currentEpoch))
+        {
+            // A sender whose ledger note belongs to the run this machine just left is never stored as a
+            // normal peer: only this run's host-confirmed pair may accept it, as independent supply evidence.
+            if (senderEpoch == 0U || senderEpoch != unchecked(currentEpoch - 1U) || highest != generation)
+                return false;
+            return StoreLegacySupplyEvidence(owner, generation, snapshot, sender);
+        }
         SyncSnapshot incoming = snapshot;
         if (_rows.TryGetValue(owner, out Row existing))
         {
@@ -451,6 +499,8 @@ public sealed class SnapshotCache
             }
             existing.Snapshot = Compose(existing);
             _rows[owner] = existing;
+            RevalidateKinds(owner);
+            if (fromHost) RevalidateLegacySupply(owner, sender, generation, recovered, incoming);
             ObserveSquadTotal(incoming, generation, fromHost, recovered);
             return true;
         }
@@ -471,8 +521,191 @@ public sealed class SnapshotCache
         }
         row.Snapshot = Compose(row);
         _rows[owner] = row;
+        RevalidateKinds(owner);
+        if (fromHost) RevalidateLegacySupply(owner, sender, generation, recovered, incoming);
         ObserveSquadTotal(incoming, generation, fromHost, recovered);
         return true;
+    }
+
+    // Side-effect-free: asks the owning exchange's explicit handshake view whether this sender's note
+    // exists and belongs to a different local run.
+    private bool IsStaleSameNumber(ulong sender, out uint highest, out uint senderEpoch, out uint currentEpoch)
+    {
+        highest = 0U; senderEpoch = 0U; currentEpoch = 0U;
+        if (_context == null || sender == 0UL) return false;
+        currentEpoch = _context.Epoch;
+        if (currentEpoch == 0U) return false;
+        if (!_context.TrySenderNote(sender, out highest, out senderEpoch)) return false;
+        return senderEpoch != currentEpoch;
+    }
+
+    private bool StoreLegacySupplyEvidence(ulong owner, uint generation, in SyncSnapshot snapshot, ulong sender)
+    {
+        if (_context == null || sender == 0UL || sender != owner || snapshot.Owner != owner) return false;
+        if (_context.Authority(out ulong host, out uint hostRun) != SnapshotAuthority.RemoteHost) return false;
+        if (host == 0UL || hostRun == 0U || host == owner) return false;
+        if (!TryHostRowPair(owner, host, hostRun, out SyncSnapshot hostRow)) return false;
+        if (hostRow.SelfSupplyUses == 0U || snapshot.SelfSupplyUses != hostRow.SelfSupplyUses
+            || snapshot.SelfAmmoUses != hostRow.SelfAmmoUses) return false;
+        _legacySupply[owner] = new LegacySupplyEvidence
+        {
+            Total = snapshot.SelfSupplyUses, Ammo = snapshot.SelfAmmoUses,
+            SenderGeneration = generation, Host = host, HostRun = hostRun,
+        };
+        return true;
+    }
+
+    private bool TryHostRowPair(ulong owner, ulong host, uint hostRun, out SyncSnapshot hostRow)
+    {
+        hostRow = default;
+        if (owner == 0UL || host == 0UL || hostRun == 0U || !_rows.TryGetValue(owner, out Row row)) return false;
+        if (!row.HasHost || row.HostSnapshotSender != host || row.HostGeneration != hostRun) return false;
+        if (row.HostSnapshot.Owner != owner) return false;
+        hostRow = row.HostSnapshot;
+        return true;
+    }
+
+    private bool TryTrustedPair(ulong owner, out uint total, out uint ammo)
+    {
+        total = 0U; ammo = 0U;
+        if (!_rows.TryGetValue(owner, out Row row)) return false;
+        SyncSnapshot effective = row.Snapshot;
+        if (effective.Owner != owner || effective.SelfSupplyUses == 0U) return false;
+        total = effective.SelfSupplyUses; ammo = effective.SelfAmmoUses;
+        return true;
+    }
+
+    // The effective pair moved on: a split describing the old pair is retired rather than left to block
+    // or be paired with the new one.
+    private void RevalidateKinds(ulong owner)
+    {
+        if (_context == null || !_kinds.TryGetValue(owner, out SupplyKindsRow held) || !held.Has) return;
+        if (!TryTrustedPair(owner, out uint total, out uint ammo)) return;
+        if (held.Block.Total != total || held.Block.Ammo != ammo)
+        {
+            _kinds.Remove(owner);
+            RetireKinds(owner, held);
+        }
+    }
+
+    private RetiredOwner RetiredOwnerFor(ulong owner, uint epoch, bool create)
+    {
+        if (owner == 0UL || epoch == 0U) return null;
+        if (_retired.TryGetValue(owner, out RetiredOwner existing))
+        {
+            AdvanceRetired(existing, epoch);
+            return existing;
+        }
+        if (!create) return null;
+        if (_retired.Count >= RetiredOwnerLimit)
+        {
+            PruneRetiredOwners(epoch);
+            if (_retired.Count >= RetiredOwnerLimit)
+            {
+                ulong victim = 0UL; uint victimEpoch = uint.MaxValue; bool found = false;
+                foreach (KeyValuePair<ulong, RetiredOwner> pair in _retired)
+                {
+                    if (!found || pair.Value.Epoch < victimEpoch)
+                    {
+                        found = true; victim = pair.Key; victimEpoch = pair.Value.Epoch;
+                    }
+                }
+                if (found) _retired.Remove(victim);
+            }
+        }
+        var created = new RetiredOwner { Epoch = epoch };
+        _retired[owner] = created;
+        return created;
+    }
+
+    private static void AdvanceRetired(RetiredOwner bucket, uint epoch)
+    {
+        if (bucket == null || bucket.Epoch == epoch) return;
+        if (bucket.Epoch != 0U && epoch == unchecked(bucket.Epoch + 1U))
+        {
+            bucket.PreviousEpoch = bucket.Epoch;
+            bucket.Previous = bucket.Current;
+            bucket.PreviousOverflow = bucket.CurrentOverflow;
+        }
+        else
+        {
+            bucket.PreviousEpoch = 0U;
+            bucket.Previous = new Dictionary<(uint Total, uint Ammo), RetiredKinds>();
+            bucket.PreviousOverflow = false;
+        }
+        bucket.Epoch = epoch;
+        bucket.Current = new Dictionary<(uint Total, uint Ammo), RetiredKinds>();
+        bucket.CurrentOverflow = false;
+    }
+
+    private void PruneRetiredOwners(uint epoch)
+    {
+        if (_retired.Count == 0 || epoch == 0U) return;
+        var drop = new List<ulong>();
+        foreach (KeyValuePair<ulong, RetiredOwner> pair in _retired)
+        {
+            AdvanceRetired(pair.Value, epoch);
+            if (pair.Value.Current.Count == 0 && pair.Value.Previous.Count == 0
+                && !pair.Value.CurrentOverflow && !pair.Value.PreviousOverflow)
+                drop.Add(pair.Key);
+        }
+        for (int index = 0; index < drop.Count; index++) _retired.Remove(drop[index]);
+    }
+
+    private void RetireKinds(ulong owner, in SupplyKindsRow held)
+    {
+        if (_context == null || !held.Has || held.Block.Owner != owner || held.Block.Total == 0U) return;
+        RetiredOwner bucket = RetiredOwnerFor(owner, _context.Epoch, true);
+        if (bucket == null) return;
+        var key = (held.Block.Total, held.Block.Ammo);
+        if (!bucket.Current.TryGetValue(key, out RetiredKinds prior))
+        {
+            if (bucket.Current.Count >= RetiredPairsPerOwnerEpoch)
+            {
+                // Keep the failure observable for this owner only; silent eviction would reopen replay.
+                bucket.CurrentOverflow = true;
+                return;
+            }
+        }
+        bucket.Current[key] = new RetiredKinds
+        {
+            Tool = held.Block.Tool, Medical = held.Block.Medical, Ambiguous = prior.Ambiguous,
+        };
+    }
+
+    private bool RetiredConflict(ulong owner, uint total, uint ammo, uint tool, uint medical)
+    {
+        if (_context == null) return false;
+        uint epoch = _context.Epoch;
+        if (epoch == 0U || !_retired.TryGetValue(owner, out RetiredOwner bucket)) return false;
+        AdvanceRetired(bucket, epoch);
+        if (bucket.CurrentOverflow || bucket.PreviousOverflow) return true;
+        var key = (total, ammo);
+        if (bucket.Current.TryGetValue(key, out RetiredKinds current))
+        {
+            if (current.Ambiguous) return true;
+            if (current.Tool == tool && current.Medical == medical) return false;
+            current.Ambiguous = true;
+            bucket.Current[key] = current;
+            return true;
+        }
+        if (bucket.Previous.TryGetValue(key, out RetiredKinds previous))
+        {
+            if (previous.Ambiguous) return true;
+            if (previous.Tool == tool && previous.Medical == medical) return false;
+            previous.Ambiguous = true;
+            bucket.Previous[key] = previous;
+            return true;
+        }
+        return false;
+    }
+
+    private void RevalidateLegacySupply(ulong owner, ulong sender, uint generation, bool recovered, in SyncSnapshot hostRow)
+    {
+        if (!_legacySupply.TryGetValue(owner, out LegacySupplyEvidence evidence)) return;
+        if (recovered || evidence.Host != sender || evidence.HostRun != generation
+            || evidence.Total != hostRow.SelfSupplyUses || evidence.Ammo != hostRow.SelfAmmoUses)
+            _legacySupply.Remove(owner);
     }
 
     private static SyncSnapshot Compose(in Row row)
@@ -506,6 +739,16 @@ public sealed class SnapshotCache
         }
         if (!row.HasPeer || row.PeerGeneration != generation) return false;
         snapshot = row.PeerSnapshot;
+        return true;
+    }
+
+    // The current host's own copy for one owner at exactly that host run and sender.
+    internal bool TryGetHost(ulong owner, ulong sender, uint generation, out SyncSnapshot snapshot)
+    {
+        snapshot = default;
+        if (owner == 0UL || sender == 0UL || !_rows.TryGetValue(owner, out Row row)) return false;
+        if (!row.HasHost || row.HostGeneration != generation || row.HostSnapshotSender != sender) return false;
+        snapshot = row.HostSnapshot;
         return true;
     }
 
@@ -557,6 +800,11 @@ public sealed class SnapshotCache
         // the owner were someone else. A relayed block comes from the host and describes the host's copy; an owner's own block
         // comes from the owner's machine and describes that machine's copy - the host's, when the owner is the host.
         public bool HostSlot;
+        // A same-number historical owner split bound to the current host row, not to its own run's slot.
+        public bool BoundToHost;
+        public uint SenderGeneration;
+        public ulong Host;
+        public uint HostRun;
     }
     private readonly Dictionary<ulong, SupplyKindsRow> _kinds = new Dictionary<ulong, SupplyKindsRow>();
 
@@ -564,8 +812,41 @@ public sealed class SnapshotCache
         bool fromOwner = true, bool senderIsHost = false)
     {
         if (owner == 0UL || !kinds.IsUsable) return false;
+        if (_context != null && fromOwner && !senderIsHost
+            && IsStaleSameNumber(owner, out uint highest, out uint senderEpoch, out uint currentEpoch))
+        {
+            // A same-number restart from an earlier run is not a normal peer split: it may only fill the
+            // pair the current host confirmed, backed by that run's independent supply evidence, never
+            // overwrite a confirmed same-pair split, and never replay a contradictory old one.
+            if (senderEpoch == 0U || senderEpoch != unchecked(currentEpoch - 1U) || highest != generation) return false;
+            if (_context.Authority(out ulong host, out uint hostRun) != SnapshotAuthority.RemoteHost
+                || host == 0UL || hostRun == 0U || host == owner) return false;
+            if (!TryHostRowPair(owner, host, hostRun, out SyncSnapshot hostRow)) return false;
+            if (hostRow.SelfSupplyUses != kinds.Total || hostRow.SelfAmmoUses != kinds.Ammo) return false;
+            if (!_legacySupply.TryGetValue(owner, out LegacySupplyEvidence evidence)
+                || evidence.Host != host || evidence.HostRun != hostRun
+                || evidence.Total != kinds.Total || evidence.Ammo != kinds.Ammo) return false;
+            if (RetiredConflict(owner, kinds.Total, kinds.Ammo, kinds.Tool, kinds.Medical)) return false;
+            _kinds.TryGetValue(owner, out SupplyKindsRow held);
+            if (held.Has && held.Block.Total == kinds.Total && held.Block.Ammo == kinds.Ammo
+                && (held.Block.Tool != kinds.Tool || held.Block.Medical != kinds.Medical))
+                return false;
+            if (held.Has && held.BoundToHost && !recovered
+                && !SyncProtocol.IsNewerOrSame(generation, held.SenderGeneration)) return false;
+            if (held.Has) RetireKinds(owner, held);
+            _kinds[owner] = new SupplyKindsRow
+            {
+                Block = kinds, Generation = hostRun, Has = true, FromOwner = true, HostSlot = true,
+                BoundToHost = true, SenderGeneration = generation, Host = host, HostRun = hostRun,
+            };
+            return true;
+        }
         if (_kinds.TryGetValue(owner, out SupplyKindsRow existing) && existing.Has)
         {
+            // A confirmed same-pair owner split cannot be overwritten by a contradictory candidate.
+            if (_context != null && existing.FromOwner && existing.Block.Total == kinds.Total && existing.Block.Ammo == kinds.Ammo
+                && (existing.Block.Tool != kinds.Tool || existing.Block.Medical != kinds.Medical))
+                return false;
             // The machine that counted the packs answers for them: its block replaces a relayed one unconditionally.
             if (fromOwner && !existing.FromOwner)
             {
@@ -635,9 +916,30 @@ public sealed class SnapshotCache
 
     public bool TryGetSupplyKinds(ulong owner, out SyncProtocol.SupplyKinds kinds)
     {
-        if (owner != 0UL && _kinds.TryGetValue(owner, out SupplyKindsRow row)) { kinds = row.Block; return true; }
         kinds = default;
-        return false;
+        if (owner == 0UL || !_kinds.TryGetValue(owner, out SupplyKindsRow row) || !row.Has) return false;
+        if (_context != null)
+        {
+            SnapshotAuthority authority = _context.Authority(out ulong host, out uint hostRun);
+            if (authority == SnapshotAuthority.Unknown) return false;
+            if (!TryTrustedPair(owner, out uint total, out uint ammo)) return false;
+            if (row.Block.Total != total || row.Block.Ammo != ammo)
+            {
+                // The effective pair moved on: the old split no longer describes the row and must not block
+                // a fresh one; it is retired rather than kept beside the new pair.
+                _kinds.Remove(owner);
+                RetireKinds(owner, row);
+                return false;
+            }
+            if (row.BoundToHost && (authority != SnapshotAuthority.RemoteHost || row.Host != host || row.HostRun != hostRun))
+            {
+                _kinds.Remove(owner);
+                RetireKinds(owner, row);
+                return false;
+            }
+        }
+        kinds = row.Block;
+        return true;
     }
 
     // 1.19.35: the split may only fill in a row it describes. The block carries the run counter of the machine that sent it, and
@@ -655,6 +957,11 @@ public sealed class SnapshotCache
     {
         if (owner == 0UL || impact == null) return false;
         if (!_kinds.TryGetValue(owner, out SupplyKindsRow kinds) || !kinds.Has) return false;
+        if (_context != null && kinds.BoundToHost)
+        {
+            if (_context.Authority(out ulong host, out uint hostRun) != SnapshotAuthority.RemoteHost
+                || kinds.Host != host || kinds.HostRun != hostRun) return false;
+        }
         if (!_rows.TryGetValue(owner, out Row row)) return false;
         if (TryApplyToSlot(row, kinds, kinds.HostSlot, impact, own)) return true;
         return TryApplyToSlot(row, kinds, !kinds.HostSlot, impact, own);
@@ -677,12 +984,51 @@ public sealed class SnapshotCache
         _rows.Remove(owner);
         _kinds.Remove(owner);
         _hostMedical.Remove(owner);
+        _legacySupply.Remove(owner);
+        _retired.Remove(owner);
     }
     public void Clear() => Clear(false);
     internal void Clear(bool preserveMedicalConflicts)
     {
-        _rows.Clear(); _kinds.Clear(); ClearHostMedicalObservations(!preserveMedicalConflicts);
+        if (_context != null)
+        {
+            uint epoch = _context.Epoch;
+            PruneRetiredOwners(epoch);
+            foreach (KeyValuePair<ulong, SupplyKindsRow> pair in _kinds) RetireKinds(pair.Key, pair.Value);
+        }
+        _rows.Clear(); _kinds.Clear(); _legacySupply.Clear();
+        ClearHostMedicalObservations(!preserveMedicalConflicts);
         _hasSquadTotal = false; _squadTotal = 0; _squadPartial = false; _squadGeneration = 0;
     }
     public IEnumerable<ulong> Owners { get { foreach (ulong owner in _rows.Keys) yield return owner; } }
+}
+
+// Connection only: SquadExchange's field initializer constructs its cache with the public default
+// signature, so this partial part supplies the explicit, side-effect-free handshake/run view there.
+internal sealed partial class SquadExchange
+{
+    public SquadExchange()
+    {
+        Cache = new SnapshotCache(new CacheContext(this));
+    }
+
+    private sealed class CacheContext : ISnapshotCacheContext
+    {
+        private readonly SquadExchange _owner;
+        public CacheContext(SquadExchange owner) { _owner = owner; }
+        public uint Epoch => _owner._generation;
+        public bool TrySenderNote(ulong sender, out uint highest, out uint epoch)
+            => _owner.Handshake.TryNote(sender, out highest, out epoch);
+        public SnapshotAuthority Authority(out ulong host, out uint hostRun)
+        {
+            host = 0UL; hostRun = 0U;
+            if (_owner._localIsMaster) return SnapshotAuthority.LocalHost;
+            ulong master = _owner._master;
+            if (master == 0UL || master == PlaceholderAuthority) return SnapshotAuthority.Unknown;
+            uint run = _owner.Handshake.GenerationOf(master);
+            if (run == 0U) return SnapshotAuthority.Unknown;
+            host = master; hostRun = run;
+            return SnapshotAuthority.RemoteHost;
+        }
+    }
 }

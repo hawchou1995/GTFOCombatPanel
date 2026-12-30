@@ -24,7 +24,7 @@ public readonly struct SquadPeer
 
 // 1.19.34: `SupplyKinds` carries the split of a row's own pack use, which travels beside the row rather than inside it so
 // that a peer on the v8 protocol keeps reading every row this build sends.
-public enum SquadSendKind { Hello, Snapshot, SupplyKinds, MedicalReceipt, ScanRoundEstimate, PenetrationReport }
+public enum SquadSendKind { Hello, Snapshot, SupplyKinds, MedicalReceipt, ScanRoundEstimate, PenetrationReport, SupplyEvidence }
 
 // One packet the exchange wants put on the wire this tick. The exchange never touches SNet itself, which
 // is what lets the whole exchange be driven in memory by the headless suite.
@@ -41,39 +41,40 @@ public readonly struct SquadSend
     public readonly ScanRoundEstimate Estimate;
     // 1.19.80: set for `PenetrationReport` only.
     public readonly PenetrationReport Penetration;
+    // 1.19.100: set for `SupplyEvidence` only.
+    public readonly SupplyEvidence Evidence;
     public readonly uint Generation;
 
     public SquadSend(SquadSendKind kind, ulong target, in SyncSnapshot snapshot, uint generation)
     {
         Kind = kind; Target = target; Snapshot = snapshot; Kinds = default; Receipt = default;
-        Estimate = default; Generation = generation; Penetration = default;
+        Estimate = default; Generation = generation; Penetration = default; Evidence = default;
     }
 
     private SquadSend(SquadSendKind kind, ulong target, in SyncSnapshot snapshot, in SyncProtocol.SupplyKinds kinds, uint generation)
     {
         Kind = kind; Target = target; Snapshot = snapshot; Kinds = kinds; Receipt = default;
-        Estimate = default; Generation = generation; Penetration = default;
+        Estimate = default; Generation = generation; Penetration = default; Evidence = default;
     }
 
     private SquadSend(SquadSendKind kind, ulong target, in MedicalReceipt receipt, uint generation)
     {
         Kind = kind; Target = target; Snapshot = default; Kinds = default; Receipt = receipt;
-        Estimate = default; Generation = generation; Penetration = default;
+        Estimate = default; Generation = generation; Penetration = default; Evidence = default;
     }
 
     private SquadSend(SquadSendKind kind, ulong target, in ScanRoundEstimate estimate, uint generation)
     {
         Kind = kind; Target = target; Snapshot = default; Kinds = default; Receipt = default;
-        Estimate = estimate; Generation = generation; Penetration = default;
+        Estimate = estimate; Generation = generation; Penetration = default; Evidence = default;
     }
 
     // 1.19.80: the pair body comes first for the same reason the receipt's and the grouping's do.
     private SquadSend(SquadSendKind kind, ulong target, in PenetrationReport report, uint generation)
     {
         Kind = kind; Target = target; Snapshot = default; Kinds = default; Receipt = default;
-        Estimate = default; Penetration = report; Generation = generation;
+        Estimate = default; Penetration = report; Generation = generation; Evidence = default;
     }
-
     // 1.19.34: the kinds packet. A factory rather than an overload, so a caller that passes `default` for a body keeps
     // resolving to the snapshot constructor instead of becoming ambiguous.
     public static SquadSend OfSupplyKinds(ulong target, in SyncProtocol.SupplyKinds kinds, uint generation)
@@ -90,6 +91,17 @@ public readonly struct SquadSend
     // 1.19.80: this machine's own penetration pair, addressed to one peer and about this machine's own seat.
     public static SquadSend OfPenetrationReport(ulong target, in PenetrationReport report, uint generation)
         => new SquadSend(SquadSendKind.PenetrationReport, target, report, generation);
+
+    // 1.19.100: the supply evidence block, addressed to one peer.
+    private SquadSend(SquadSendKind kind, ulong target, in SupplyEvidence evidence, uint generation)
+    {
+        Kind = kind; Target = target; Snapshot = default; Kinds = default; Receipt = default;
+        Estimate = default; Penetration = default; Generation = generation; Evidence = evidence;
+    }
+
+    // 1.19.100: one supply evidence block, addressed to one peer.
+    public static SquadSend OfSupplyEvidence(ulong target, in SupplyEvidence evidence, uint generation)
+        => new SquadSend(SquadSendKind.SupplyEvidence, target, evidence, generation);
 }
 
 // What the exchange decided about one received packet, with everything the diagnostic line needs: who it
@@ -142,7 +154,7 @@ public readonly struct SquadDecision
 // Authority is decided by the roster, not by trust in the packet: a machine may describe any player if it
 // is the host, and otherwise only the player whose identity it actually is. A row about somebody else from
 // a peer that is not the host is dropped.
-internal sealed class SquadExchange
+internal sealed partial class SquadExchange
 {
     // One row per player per second. The result screens are static, so this only has to keep up with play.
     public const float SnapshotSeconds = 1f;
@@ -176,6 +188,45 @@ internal sealed class SquadExchange
     // The lookups the previous roster held, so a seat that changed hands is noticed and forgotten.
     private readonly List<ulong> Known = new List<ulong>();
 
+    // ---- 1.19.100 (Supply-20): kind7 supply evidence, its outbound pacing and the projection helper ----
+    // The ledger is fed only by OnSupplyEvidence, after the outer layer has verified sender, roster, role,
+    // v8 hello, generation and recipient run. Project reads it as a pure function; nothing here is ever
+    // written into a capture row, and no View* field is ever read back.
+    private readonly SupplyEvidenceLedger _supplyEvidence = new SupplyEvidenceLedger();
+    private Func<ulong, byte> _supplyLocalMask;
+    private Func<ulong, long> _supplyLocalMedical;
+    private Func<ulong, bool> _supplyHostNone;
+    private bool _supplyConfigured;
+    // Strictly monotonic for the process lifetime: a chain's revision is compared inside the receiver's
+    // ledger, which may survive a sender-side reset, so it is never rewound.
+    private uint _supplyRevision;
+    private bool _supplyViewLatched;
+    private bool _supplyStarted;
+    private bool _supplyRosterKnown;
+    private bool _supplyTainted;
+    private bool _supplyComplete;
+    private bool _supplyLocalPresent;
+    private ulong[] _supplyMembers;
+    private int _supplyMemberCount;
+    private readonly ulong[] _supplyMemberScratch = new ulong[4];
+    // Bound per machine: 1 self report + 4 giver contributions + 4 host summaries + slack.
+    private const int MaxSupplyOutbound = 12;
+    private const float SupplyResendSeconds = 3f;
+    private struct SupplyOutbound
+    {
+        public byte Flags, Known;
+        public ulong Owner;
+        public uint Ammo, Tool, Medical, Revision;
+        public float LastSent;
+        public bool Emitted;
+    }
+    private readonly SupplyOutbound[] _supplyOut = new SupplyOutbound[MaxSupplyOutbound];
+    private int _supplyOutCount;
+    // Peers whose v8 hello was accepted at the generation recorded here. A kind7 packet may neither
+    // establish a hello nor adopt a counter; a peer restarted at a new generation has to greet again.
+    private readonly ulong[] _supplyHelloLookup = new ulong[8];
+    private readonly uint[] _supplyHelloGeneration = new uint[8];
+
     // The lookup a client's master carries when the roster could not name one: "a vanilla host", which never answers and is
     // never a peer. It is named here because two other places have to tell it apart from a real authority - the display
     // path (which asks the estimate box for the authority it holds instead of answering the dash) and the roster rebuild
@@ -204,6 +255,34 @@ internal sealed class SquadExchange
     private ulong _expeditionHost;
     private uint _expeditionGeneration;
     private bool _hasExpedition;
+    // A same-GUID re-entry whose first roster frame held only the host or the local seat: the rebind stays
+    // armed for this local run and is applied to the human peers the next real roster frame adds.
+    private bool _resumeRebind;
+    private ulong _resumeHost;
+    private uint _resumeEpoch;
+
+    // Same-number restart across expeditions: the previous run's last accepted figures per seat, kept only to
+    // prove this run's stream has progressed, and the observations of this run used to establish that.
+    private const int MaxLegacyPeers = 8;
+    private struct LegacyFigure
+    {
+        public ulong Lookup;
+        public uint Total, Ammo, Supply, Kills, Shots;
+        public float Damage;
+        public bool HasSplit;
+        public uint SplitTotal, SplitAmmo, SplitTool, SplitMedical;
+    }
+    private struct LegacyObservation
+    {
+        public ulong Lookup;
+        public uint Generation, Total, Ammo, Supply, Kills, Shots;
+        public float Damage;
+        public bool Established;
+    }
+    private readonly LegacyFigure[] _legacyFigures = new LegacyFigure[MaxLegacyPeers];
+    private int _legacyFigureCount;
+    private readonly LegacyObservation[] _legacyObservations = new LegacyObservation[MaxLegacyPeers];
+    private int _legacyObservationCount;
 
     // 1.19.43: one late greeting for this expedition's host, from a client that has already spent its whole bounded
     // probe on it.
@@ -356,6 +435,11 @@ internal sealed class SquadExchange
     internal void ObserveExpedition(string sessionGuid)
     {
         if (string.IsNullOrEmpty(sessionGuid)) return;
+        // An unreadable roster frame (placeholder authority) or an empty frame proves nothing about which
+        // expedition this is; it must not overwrite the recorded host/run and consume the same-expedition
+        // receipt that the first real frame still needs.
+        if (_master == PlaceholderAuthority || _master == 0UL || (!_localIsMaster && Peers.Count == 0))
+            return;
         if (_hasExpedition
             && _expeditionGuid == sessionGuid
             && _expeditionHost != 0UL
@@ -375,11 +459,33 @@ internal sealed class SquadExchange
                 Cache.ClearHostMedicalObservations(false);
             }
             Handshake.RebindEpoch(_master, _expeditionGeneration, _generation);
+            // The same re-entry leaves every other human still on the roster in this same expedition at
+            // its own unchanged counter too: its rows and splits are this expedition's, not the run
+            // this machine left, so the note each of them earned in the immediately preceding run is
+            // re-anchored under the same constraints (same GUID, same host, client, next generation,
+            // current human roster). A roster frame that arrives with only the host is completed by the
+            // next real frame, which re-runs this rebind for the peers it adds.
+            _resumeRebind = true;
+            _resumeHost = _master;
+            _resumeEpoch = _generation;
+            RebindCurrentPeers(_expeditionGeneration, _generation);
         }
+        else if (_resumeRebind && (sessionGuid != _expeditionGuid || _master != _resumeHost || _generation != _resumeEpoch))
+            _resumeRebind = false;
         _expeditionGuid = sessionGuid;
         _expeditionHost = _master;
         _expeditionGeneration = _generation;
         _hasExpedition = true;
+    }
+
+    private void RebindCurrentPeers(uint oldEpoch, uint newEpoch)
+    {
+        for (int index = 0; index < Peers.Count; index++)
+        {
+            SquadPeer peer = Peers[index];
+            if (!peer.IsHuman || peer.IsLocal) continue;
+            Handshake.RebindEpoch(peer.Lookup, oldEpoch, newEpoch);
+        }
     }
 
     // 1.19.82: true only when the current host has been accepted as the authority of this machine's own row in this
@@ -416,6 +522,9 @@ internal sealed class SquadExchange
     {
         // 1.19.77: a receipt counts a pack of the run that just ended. Both halves - what this machine owed another seat
         // and what a peer said it applied here - go with the cached rows, the handshake and the probe.
+        CaptureLegacyFigures();
+        ResetLegacyObservations();
+        _resumeRebind = false;
         Receipts.Clear();
         ScanEstimates.Clear();
         Penetrations.Clear();
@@ -433,6 +542,7 @@ internal sealed class SquadExchange
         // new one, so a packet kept from before it must never be re-judged against that new roster - the peer may not
         // even be in this expedition, and a hello is answered only for the session that received it.
         _deferred.Clear();
+        ResetSupplyLifecycle();
         unchecked { _generation++; }
         if (_generation == 0) _generation = 1;
         Report("[DIAG] squad sync run counter: this machine's run is now generation=" + _generation
@@ -443,6 +553,9 @@ internal sealed class SquadExchange
     // which run they were in and every row they described all belong to the session that just ended.
     internal void ResetPeers()
     {
+        CaptureLegacyFigures();
+        ResetLegacyObservations();
+        _resumeRebind = false;
         // 1.19.77: the receipts describe the session that just ended, exactly like the rows and the handshakes above.
         Receipts.Clear();
         ScanEstimates.Clear();
@@ -462,6 +575,7 @@ internal sealed class SquadExchange
         _lateHelloDue = float.NaN;
         // A hello waiting for the roster is about the lobby that just ended, so it goes with it.
         _deferred.Clear();
+        ResetSupplyLifecycle();
         Report("[DIAG] squad sync peers cleared: the lobby, the session or this machine's role in it changed, so every peer is fresh again.");
     }
 
@@ -494,6 +608,11 @@ internal sealed class SquadExchange
             _hostMedicalReentryFloor = 0;
             Cache.ClearHostMedicalObservations(true);
         }
+        // 1.19.100: a genuine change of hands or of this machine's role clears every supply evidence chain
+        // and outbound revision state of the previous authority; a placeholder frame (unreadable roster) is
+        // only handled as a roster gap by UpdateSupplyRoster, so the next real host change still clears.
+        bool supplyReset = _supplyStarted && (localIsMaster != _localIsMaster
+            || (master != _master && master != 0UL && master != PlaceholderAuthority));
         if (master != _master)
         {
             _master = master;
@@ -507,6 +626,7 @@ internal sealed class SquadExchange
             // is not cleared a second time by its own return (`ScanRoundEstimateInbox.Holds`). Only a real change of
             // hands, a lobby that ended or a seat that left empties it.
             if (Peers.Count > 0 && !ScanEstimates.Holds(master)) ScanEstimates.Clear();
+            CaptureLegacyFigures();
             Cache.Clear(!newMedicalAuthority);
             // 1.19.80: a pair describes a row the previous authority's rows replaced, and the handshake is reset just below,
             // so it is dropped with them rather than waiting for a row of the same lookup to come back.
@@ -516,8 +636,17 @@ internal sealed class SquadExchange
             Report("[DIAG] squad sync authority: this machine is " + (localIsMaster ? "the host" : "a client")
                 + ", and the host is peer=" + master + "; every row the previous authority described has been dropped.");
         }
+        if (supplyReset) TaintSupplyState();
         _localIsMaster = localIsMaster;
         Prune();
+        if (_resumeRebind)
+        {
+            if (_generation != _resumeEpoch || _localIsMaster || _master != _resumeHost
+                || _master == 0UL || _master == PlaceholderAuthority)
+                _resumeRebind = false;
+            else RebindCurrentPeers(unchecked(_resumeEpoch - 1U), _resumeEpoch);
+        }
+        UpdateSupplyRoster(supplyReset);
     }
 
     // A peer that is no longer slotted is dropped from the bookkeeping, so a player who later sits in that
@@ -556,6 +685,11 @@ internal sealed class SquadExchange
             ScanEstimates.Forget(lookup);
             // 1.19.80: a pair describes one seat's own row, so it leaves with that seat.
             Penetrations.Forget(lookup);
+            // 1.19.100: a departed or replaced seat carries no supply evidence chain: nothing it said and nothing
+            // said about it can come back for a later occupant of the same lookup.
+            _supplyEvidence.Forget(lookup);
+            ForgetSupplyOutboundOwner(lookup);
+            ForgetSupplyHello(lookup);
             removedCachedRow |= hadCachedRow;
             Report("[DIAG] squad roster departed: lookup=" + lookup + "; cachedRowRemoved="
                 + hadCachedRow.ToString().ToLowerInvariant() + "; handshake state removed.");
@@ -753,6 +887,9 @@ internal sealed class SquadExchange
                     sends.Add(SquadSend.OfPenetrationReport(peer.Lookup, CapturePairs(own, _local, _generation), pairRun));
             }
         }
+        // 1.19.100: supply evidence rides the same one-second snapshot cadence, after the rows and receipts
+        // above; disabled unless the integrator connected the capture delegates, so old tests see no new sends.
+        AppendSupplyEvidenceSends(measured, sends, now);
         return sends;
     }
 
@@ -893,10 +1030,23 @@ internal sealed class SquadExchange
             // described at all, and the receiver refuses `Owner == 0` anyway, so that is all that is skipped.
             if (peer.Lookup == 0UL) continue;
             CombatPlayer row = Find(measured, peer.Lookup);
-            if (row == null) continue;
-            SyncSnapshot snapshot = SyncProtocol.Capture(row, _primarySlot, _specialSlot, _classSlot, _meleeSlot, total, true, partial);
-            if (Cache.TryGet(peer.Lookup, out SyncSnapshot fromPeer))
-                snapshot = CombatMerge.PreferClientOwned(snapshot, fromPeer);
+            bool cached = Cache.TryGet(peer.Lookup, out SyncSnapshot fromPeer);
+            SyncSnapshot snapshot;
+            if (row == null)
+            {
+                // The host measured no row for this seat, only what the player itself reported: relay that
+                // cached description rather than dropping the seat from the squad's rows.
+                if (!cached) continue;
+                snapshot = fromPeer;
+                snapshot.SquadEnemyDamage = (float)total;
+                snapshot.Set(SyncFlags.SquadDamageKnown, true);
+                snapshot.Set(SyncFlags.SquadDamagePartial, partial);
+            }
+            else
+            {
+                snapshot = SyncProtocol.Capture(row, _primarySlot, _specialSlot, _classSlot, _meleeSlot, total, true, partial);
+                if (cached) snapshot = CombatMerge.PreferClientOwned(snapshot, fromPeer);
+            }
             sends.Add(new SquadSend(SquadSendKind.Snapshot, target, snapshot, _generation));
             // 1.19.78: the grouping this host formed for that player's confirmed marks, beside the row. Only a figure it
             // really has goes out, the packet is addressed to one peer, and a client that cannot read the kind keeps the
@@ -925,7 +1075,7 @@ internal sealed class SquadExchange
             // connected to that player has no other way to show their kinds (review C2). The block keeps the described player as its
             // owner; the receiver accepts it from the host only for a player on its own roster, keeps the owner's own block as the
             // authority if that ever arrives, and applies it only to the exact pair the row already holds.
-            if (SyncProtocol.TryCaptureSupplyKinds(row, out SyncProtocol.SupplyKinds kinds))
+            if (TryForwardSupplyKinds(row, peer.Lookup, snapshot, out SyncProtocol.SupplyKinds kinds))
                 sends.Add(SquadSend.OfSupplyKinds(target, kinds, _generation));
         }
     }
@@ -950,6 +1100,220 @@ internal sealed class SquadExchange
         for (int index = 0; rows != null && index < rows.Count; index++)
             if (rows[index] != null && rows[index].Lookup == lookup) return rows[index];
         return null;
+    }
+
+    // The row a supply decision is read from: the measured row merged with this run's cached description and
+    // the split the cache paired with it, exactly as `Project` does. Always a clone - the capture store is
+    // never written. The host's own measured positive medical is kept aside as a witness so a remote
+    // snapshot can neither erase it nor have it added twice.
+    private CombatPlayer SupplyMergedRow(CombatPlayer measuredRow, ulong owner, out long localMedical)
+    {
+        CombatPlayer merged = measuredRow != null
+            ? measuredRow.Clone()
+            : new CombatPlayer(owner) { DisplaySlot = int.MaxValue, Name = string.Empty, StatisticsAvailable = true };
+        localMedical = owner != _local && merged.Impact.SelfMedicalCredited && merged.Impact.SelfMedicalUses > 0
+            ? merged.Impact.SelfMedicalUses : 0;
+        if (Cache.TryGet(owner, out SyncSnapshot snapshot))
+            CombatMerge.ApplyRemote(merged, snapshot, _primarySlot, _specialSlot, _classSlot, _meleeSlot, _local);
+        Cache.TryApplySupplyKinds(owner, merged.Impact, owner == _local);
+        return merged;
+    }
+
+    // The split forwarded beside a host's row: only the split the cache paired with the exact row and run
+    // that produced `snapshot`, and only when it describes the totals `snapshot` actually carries.
+    private bool TryForwardSupplyKinds(CombatPlayer measuredRow, ulong owner, in SyncSnapshot snapshot, out SyncProtocol.SupplyKinds kinds)
+    {
+        kinds = default;
+        if (snapshot.Owner != owner) return false;
+        CombatPlayer merged = SupplyMergedRow(measuredRow, owner, out _);
+        if (!SyncProtocol.TryCaptureSupplyKinds(merged, out kinds)) return false;
+        if (kinds.Owner != owner || kinds.Total != snapshot.SelfSupplyUses || kinds.Ammo != snapshot.SelfAmmoUses)
+        {
+            kinds = default;
+            return false;
+        }
+        return true;
+    }
+
+    // ---------------------------------------------------------------- same-number restart across runs (display only)
+
+    private static uint LegacyKills(in SyncSnapshot s)
+        => unchecked(s.KillMinor + s.KillElite + s.KillBoss + s.KillMelee + s.KillScout);
+
+    private static uint LegacyShots(in SyncSnapshot s)
+        => unchecked(s.PrimaryShots + s.SpecialShots);
+
+    private void ResetLegacyObservations()
+    {
+        Array.Clear(_legacyObservations, 0, _legacyObservations.Length);
+        _legacyObservationCount = 0;
+    }
+
+    private int FindLegacyFigure(ulong lookup)
+    {
+        for (int index = 0; index < _legacyFigureCount; index++)
+            if (_legacyFigures[index].Lookup == lookup) return index;
+        return -1;
+    }
+
+    private int FindLegacyObservation(ulong lookup)
+    {
+        for (int index = 0; index < _legacyObservationCount; index++)
+        {
+            LegacyObservation obs = _legacyObservations[index];
+            if (obs.Lookup == lookup && obs.Generation == _generation) return index;
+        }
+        return -1;
+    }
+
+    private static bool LegacyProgressed(uint total, uint ammo, uint supply, uint kills, uint shots, float damage, in SyncSnapshot s)
+    {
+        if (s.SelfSupplyUses > total && s.SelfAmmoUses >= ammo) return true;
+        if (s.SelfSupplyUses >= total && s.SelfAmmoUses > ammo) return true;
+        if (s.SupplyUses > supply && s.SelfSupplyUses >= total) return true;
+        if (LegacyKills(s) > kills) return true;
+        if (LegacyShots(s) > shots) return true;
+        return s.EnemyDamage > damage + 0.01f;
+    }
+
+    // Remember what the previous run last accepted for each seat, before the cache is cleared. These figures
+    // are never displayed again; they are only compared with this run's figures to prove a fresh stream.
+    private void CaptureLegacyFigures()
+    {
+        foreach (ulong owner in Cache.Owners)
+        {
+            if (owner == 0UL || !Cache.TryGet(owner, out SyncSnapshot snap)) continue;
+            int slot = FindLegacyFigure(owner);
+            if (slot < 0)
+            {
+                if (_legacyFigureCount >= MaxLegacyPeers) continue;
+                slot = _legacyFigureCount++;
+                _legacyFigures[slot] = default;
+                _legacyFigures[slot].Lookup = owner;
+            }
+            LegacyFigure figure = _legacyFigures[slot];
+            figure.Total = snap.SelfSupplyUses; figure.Ammo = snap.SelfAmmoUses;
+            figure.Supply = snap.SupplyUses; figure.Kills = LegacyKills(snap);
+            figure.Shots = LegacyShots(snap); figure.Damage = snap.EnemyDamage;
+            if (Cache.TryGetSupplyKinds(owner, out SyncProtocol.SupplyKinds kinds))
+            {
+                figure.HasSplit = true; figure.SplitTotal = kinds.Total; figure.SplitAmmo = kinds.Ammo;
+                figure.SplitTool = kinds.Tool; figure.SplitMedical = kinds.Medical;
+            }
+            _legacyFigures[slot] = figure;
+        }
+    }
+
+    private void NoteLegacyObservation(ulong owner, in SyncSnapshot snap)
+    {
+        if (owner == 0UL) return;
+        int slot = FindLegacyObservation(owner);
+        bool established = false;
+        if (slot >= 0)
+        {
+            LegacyObservation prior = _legacyObservations[slot];
+            if (prior.Established || LegacyProgressed(prior.Total, prior.Ammo, prior.Supply, prior.Kills, prior.Shots, prior.Damage, snap))
+                established = true;
+        }
+        int figureIndex = FindLegacyFigure(owner);
+        if (figureIndex >= 0)
+        {
+            LegacyFigure figure = _legacyFigures[figureIndex];
+            if (figure.HasSplit || figure.Total != 0U || figure.Ammo != 0U || figure.Supply != 0U
+                || figure.Kills != 0U || figure.Shots != 0U || figure.Damage > 0f)
+                if (LegacyProgressed(figure.Total, figure.Ammo, figure.Supply, figure.Kills, figure.Shots, figure.Damage, snap))
+                    established = true;
+        }
+        if (slot < 0)
+        {
+            if (_legacyObservationCount >= MaxLegacyPeers) return;
+            slot = _legacyObservationCount++;
+            _legacyObservations[slot] = default;
+        }
+        LegacyObservation obs = slot >= 0 && _legacyObservations[slot].Lookup == owner ? _legacyObservations[slot] : default;
+        obs.Lookup = owner; obs.Generation = _generation;
+        obs.Total = snap.SelfSupplyUses; obs.Ammo = snap.SelfAmmoUses; obs.Supply = snap.SupplyUses;
+        obs.Kills = LegacyKills(snap); obs.Shots = LegacyShots(snap); obs.Damage = snap.EnemyDamage;
+        obs.Established = established || obs.Established;
+        _legacyObservations[slot] = obs;
+    }
+
+    private void MarkLegacyEstablished(ulong owner)
+    {
+        if (owner == 0UL) return;
+        int slot = FindLegacyObservation(owner);
+        if (slot < 0)
+        {
+            if (_legacyObservationCount >= MaxLegacyPeers) return;
+            slot = _legacyObservationCount++;
+            _legacyObservations[slot] = default;
+        }
+        LegacyObservation obs = _legacyObservations[slot];
+        obs.Lookup = owner; obs.Generation = _generation; obs.Established = true;
+        _legacyObservations[slot] = obs;
+    }
+
+    private bool LegacyEstablished(ulong owner)
+    {
+        int slot = FindLegacyObservation(owner);
+        return slot >= 0 && _legacyObservations[slot].Established;
+    }
+
+    // A restarted peer whose own counter happened to land on the number this machine already took in the
+    // run it just left: display-only supply recovery needs the peer's qualified same-generation hello this
+    // run, the current host's accepted current-generation row for that peer, and independent progress that
+    // distinguishes this run's stream from a replayed old packet.
+    private bool LegacyResumePreconditions(ulong peer, uint generation, out SyncSnapshot hostRow)
+    {
+        hostRow = default;
+        if (_localIsMaster || _master == 0UL || _master == PlaceholderAuthority) return false;
+        if (peer == 0UL || peer == _local || peer == _master) return false;
+        if (!TryPeer(peer, out SquadPeer member) || !member.IsHuman) return false;
+        if (!HasSupplyHello(peer, generation)) return false;
+        if (!Handshake.TryNote(peer, out uint highest, out uint epoch)) return false;
+        if (highest != generation || epoch == 0U || epoch != unchecked(_generation - 1U)) return false;
+        if (!Handshake.IsAnswered(_master) || !Handshake.GenerationKnown(_master)) return false;
+        uint hostRun = Handshake.GenerationOf(_master);
+        if (hostRun == 0U || !Cache.TryGetHost(peer, _master, hostRun, out hostRow)) return false;
+        if (hostRow.Owner != peer) return false;
+        return hostRow.SelfSupplyUses != 0U || hostRow.SelfAmmoUses != 0U;
+    }
+
+    private bool TryLegacyResumeSnapshot(ulong sender, uint generation, in SyncSnapshot snapshot, bool fromHost, out SquadDecision decision)
+    {
+        decision = default;
+        if (fromHost || snapshot.Owner != sender) return false;
+        if (!LegacyResumePreconditions(sender, generation, out SyncSnapshot hostRow)) return false;
+        if (snapshot.SelfSupplyUses != hostRow.SelfSupplyUses || snapshot.SelfAmmoUses != hostRow.SelfAmmoUses) return false;
+        NoteLegacyObservation(sender, snapshot);
+        if (!LegacyEstablished(sender)) return false;
+        if (!Cache.Store(sender, generation, snapshot, false, false, sender)) return false;
+        decision = Accept("snapshot", "same-number restart: the current host accepted this run's row and independent progress proves the new run; stored for display only", sender, generation);
+        return true;
+    }
+
+    private bool TryLegacyResumeKinds(ulong sender, uint generation, in SyncProtocol.SupplyKinds kinds, bool fromOwner, bool fromHost, out SquadDecision decision)
+    {
+        decision = default;
+        if (!fromOwner || fromHost || kinds.Owner != sender || !kinds.IsUsable) return false;
+        if (!LegacyResumePreconditions(sender, generation, out SyncSnapshot hostRow)) return false;
+        if (kinds.Total != hostRow.SelfSupplyUses || kinds.Ammo != hostRow.SelfAmmoUses) return false;
+        if (Cache.TryGetFrom(sender, false, generation, out SyncSnapshot ownRow)
+            && (ownRow.SelfSupplyUses != kinds.Total || ownRow.SelfAmmoUses != kinds.Ammo)) return false;
+        int figureIndex = FindLegacyFigure(sender);
+        if (figureIndex >= 0)
+        {
+            LegacyFigure figure = _legacyFigures[figureIndex];
+            if (figure.HasSplit && figure.SplitTotal == kinds.Total && figure.SplitAmmo == kinds.Ammo
+                && (figure.SplitTool != kinds.Tool || figure.SplitMedical != kinds.Medical)) return false;
+        }
+        if (Cache.TryGetSupplyKinds(sender, out SyncProtocol.SupplyKinds held)
+            && (held.Total != kinds.Total || held.Ammo != kinds.Ammo || held.Tool != kinds.Tool || held.Medical != kinds.Medical))
+            return false;
+        if (!LegacyEstablished(sender)) return false;
+        if (!Cache.StoreSupplyKinds(sender, generation, kinds, false, true, false)) return false;
+        decision = Accept("supply kinds", "same-number restart: the split matches the current host's row and the independently established current run; display only", sender, generation);
+        return true;
     }
 
     // ---------------------------------------------------------------- what comes in
@@ -985,6 +1349,7 @@ internal sealed class SquadExchange
         // 1.19.35: one place does the cleanup a restart needs, because three packets can consume that recovery and all three must
         // leave the cache in the same state (`ForgetRestartedRun`).
         if (recovered) ForgetRestartedRun(sender);
+        NoteSupplyHello(sender, generation);
         answer = Handshake.ShouldAnswer(sender, now);
         return Accept("hello", recovered
             ? "the sender restarted, its stale cached row was cleared, and its run counter is adopted"
@@ -1014,6 +1379,9 @@ internal sealed class SquadExchange
             ScanEstimates.Clear();
             // 1.19.80: and so does every penetration pair a peer stated for its own row of that run.
             Penetrations.Clear();
+            // 1.19.100: a restarted host begins a new run of its own; every chain it fed, its summaries and
+            // the whole-run roster proof go with it, and no old zero may be re-confirmed by its new run.
+            TaintSupplyState();
         }
         else
         {
@@ -1022,6 +1390,8 @@ internal sealed class SquadExchange
             // restarted out of, so it leaves with the row it was printed beside; the restarted peer's own new pair
             // is then taken in the new run instead of being refused as older than the one left behind.
             Penetrations.Forget(sender);
+            // 1.19.100: the restarted peer's supply chains and the evidence about its seat described its old run.
+            ForgetSupplyPeer(sender);
             if (Cache.TryGetSquadTotal(out double remainingTotal, out bool remainingPartial))
             {
                 _squadTotal = remainingTotal;
@@ -1089,7 +1459,10 @@ internal sealed class SquadExchange
         if (!fromHost && snapshot.Owner != sender)
             return Refuse("snapshot", "a row about another player from a peer that is not the host", sender, generation);
         if (!Handshake.AcceptsFrom(sender, generation, now, _generation, true, out bool recovered))
+        {
+            if (TryLegacyResumeSnapshot(sender, generation, snapshot, fromHost, out SquadDecision legacyRow)) return legacyRow;
             return Refuse("snapshot", Handshake.DescribeStale(sender), sender, generation);
+        }
         // 1.19.80: the fence decides first, the liveness note follows it - a row of a run this machine has left is not
         // evidence that its sender may still be written to.
         Handshake.Heard(sender, now);
@@ -1102,6 +1475,8 @@ internal sealed class SquadExchange
         if (received.Owner != sender) received.Set2(SyncFlags2.ScanUsesMeasured, false);
         if (!Cache.Store(received.Owner, generation, received, fromHost, recovered, sender))
             return Refuse("snapshot", "a row from an older run than the one already held for that player", sender, generation);
+        if (fromHost && received.Owner != sender && received.Owner != _local)
+            NoteLegacyObservation(received.Owner, received);
         // The total and its "covers only what this host could measure" bit always move together, so a share
         // divided by a partial denominator is printed as the estimate it is.
         if (fromHost && snapshot.Has(SyncFlags.SquadDamageKnown))
@@ -1168,7 +1543,10 @@ internal sealed class SquadExchange
         if (Discovery.NoteInbound(sender))
             Report("[DIAG] squad sync discovery: peer=" + sender + " proved it runs this build by sending this machine a split of a pack use.");
         if (!Handshake.AcceptsFrom(sender, generation, now, _generation, true, out bool recovered))
+        {
+            if (TryLegacyResumeKinds(sender, generation, kinds, fromOwner, fromHost, out SquadDecision legacyKinds)) return legacyKinds;
             return Refuse("supply kinds", Handshake.DescribeStale(sender), sender, generation);
+        }
         // 1.19.80: a refused packet is not evidence that its sender is alive for this machine's send path. The liveness
         // note is written only once the fence has taken the packet, so a straggler cannot keep a peer's route warm.
         Handshake.Heard(sender, now);
@@ -1570,6 +1948,12 @@ internal sealed class SquadExchange
         long received = localIsAuthority ? 0 : Receipts.Received();
         foreach (CombatPlayer row in rows)
         {
+            // 1.19.99: on the authority this machine measured every seat itself (`MedicalPackCredit.Apply` ->
+            // `CreditSelfSupply(Medical)`). Keep that positive count before a remote ordinary row drops the
+            // split below; it is carried only in the independent witness field, never in the pair's own fields.
+            long localMedical = localIsAuthority && row.Lookup != self && row.Lookup != 0UL
+                && row.Impact.SelfMedicalCredited && row.Impact.SelfMedicalUses > 0
+                ? row.Impact.SelfMedicalUses : 0;
             if (Cache.TryGet(row.Lookup, out SyncSnapshot snapshot))
                 CombatMerge.ApplyRemote(row, snapshot, _primarySlot, _specialSlot, _classSlot, _meleeSlot, self);
             // 1.19.80: the penetration pairs that peer stated for itself, written into this *projected* row and nowhere else.
@@ -1586,9 +1970,18 @@ internal sealed class SquadExchange
             if (received > 0 && row.Lookup == self) MedicalReceiptLedger.Project(row.Impact, received);
             // Never add a host total to locally/peer-observed packs; witnesses can overlap. The formatter
             // chooses the stronger bound without mutating the measured pair. A migration/reset clears the cache.
-            row.Impact.HostMedicalObservedLowerBound = localIsAuthority || GenerationOf(_master) != _hostMedicalGeneration
-                || !HostMedicalMayObserve(_hostMedicalGeneration)
-                ? 0 : Cache.HostMedicalLowerBound(_master, row.Lookup, _hostMedicalGeneration);
+            // 1.19.99: the authority keeps the positive count it measured for a remote seat when a client
+            // snapshot wipes the split; this machine's own row still reports no separate witness.
+            if (localIsAuthority)
+                row.Impact.HostMedicalObservedLowerBound = localMedical;
+            else
+                row.Impact.HostMedicalObservedLowerBound = GenerationOf(_master) != _hostMedicalGeneration
+                    || !HostMedicalMayObserve(_hostMedicalGeneration)
+                    ? 0 : Cache.HostMedicalLowerBound(_master, row.Lookup, _hostMedicalGeneration);
+            // 1.19.100: kind7 evidence and local capture masks projected onto this clone only. The capture row
+            // stays untouched, old legacy fields are read as witnesses and never rewritten, and no View* field
+            // is read back into any counter or outgoing packet.
+            ApplySupplyEvidenceProjection(row, self, localIsAuthority);
         }
         return rows;
     }
@@ -1627,6 +2020,477 @@ internal sealed class SquadExchange
     {
         for (int index = 0; index < rows.Count; index++) if (rows[index].Lookup == lookup) return true;
         return false;
+    }
+
+    // ---------------------------------------------------------------- 1.19.100: Supply-20 exchange
+
+    // The three capture delegates are connected once by CombatSync at initialization. When none is connected
+    // the exchange keeps the pre-1.19.100 behaviour exactly: no kind7 packet is emitted and Project never
+    // writes the supply view, so old headless tests and old pure callers are untouched.
+    internal void ConfigureSupplyEvidence(Func<ulong, byte> localMask, Func<ulong, long> localMedical, Func<ulong, bool> hostNone)
+    {
+        _supplyLocalMask = localMask;
+        _supplyLocalMedical = localMedical;
+        _supplyHostNone = hostNone;
+        _supplyConfigured = localMask != null || localMedical != null || hostNone != null;
+    }
+
+    private void ResetSupplyLifecycle()
+    {
+        _supplyEvidence.Clear();
+        _supplyOutCount = 0;
+        ClearSupplyHello();
+        _supplyStarted = false;
+        _supplyRosterKnown = false;
+        _supplyTainted = false;
+        _supplyComplete = false;
+        _supplyMembers = null;
+        _supplyMemberCount = 0;
+        _supplyLocalPresent = false;
+    }
+
+    // A change of host, role, restart or roster invalidates every chain and every whole-run claim: old zeros
+    // cannot survive it, and the local view will be explicitly rewritten with known=0 and the known positives.
+    private void TaintSupplyState()
+    {
+        _supplyEvidence.WithdrawAndClear();
+        _supplyOutCount = 0;
+        ClearSupplyHello();
+        _supplyTainted = true;
+        _supplyRosterKnown = false;
+        _supplyComplete = false;
+        _supplyMembers = null;
+        _supplyMemberCount = 0;
+        _supplyLocalPresent = false;
+    }
+
+    private void ForgetSupplyPeer(ulong lookup)
+    {
+        if (lookup == 0UL) return;
+        _supplyEvidence.Forget(lookup);
+        ForgetSupplyOutboundOwner(lookup);
+        ForgetSupplyHello(lookup);
+        _supplyTainted = true;
+        _supplyComplete = false;
+    }
+
+    private void ForgetSupplyOutboundOwner(ulong owner)
+    {
+        if (owner == 0UL) return;
+        for (int index = _supplyOutCount - 1; index >= 0; index--)
+        {
+            if (_supplyOut[index].Owner != owner) continue;
+            _supplyOutCount--;
+            _supplyOut[index] = _supplyOut[_supplyOutCount];
+            _supplyOut[_supplyOutCount] = default;
+        }
+    }
+
+    private void ClearSupplyHello()
+    {
+        Array.Clear(_supplyHelloLookup, 0, _supplyHelloLookup.Length);
+        Array.Clear(_supplyHelloGeneration, 0, _supplyHelloGeneration.Length);
+    }
+
+    private void ForgetSupplyHello(ulong lookup)
+    {
+        if (lookup == 0UL) return;
+        for (int index = 0; index < _supplyHelloLookup.Length; index++)
+        {
+            if (_supplyHelloLookup[index] != lookup) continue;
+            _supplyHelloLookup[index] = 0UL;
+            _supplyHelloGeneration[index] = 0U;
+        }
+    }
+
+    private void NoteSupplyHello(ulong lookup, uint generation)
+    {
+        if (lookup == 0UL || generation == 0U) return;
+        int free = -1;
+        for (int index = 0; index < _supplyHelloLookup.Length; index++)
+        {
+            if (_supplyHelloLookup[index] == lookup)
+            {
+                _supplyHelloGeneration[index] = generation;
+                return;
+            }
+            if (free < 0 && _supplyHelloLookup[index] == 0UL) free = index;
+        }
+        if (free < 0) free = 0;
+        _supplyHelloLookup[free] = lookup;
+        _supplyHelloGeneration[free] = generation;
+    }
+
+    private bool HasSupplyHello(ulong lookup, uint generation)
+    {
+        if (lookup == 0UL || generation == 0U) return false;
+        for (int index = 0; index < _supplyHelloLookup.Length; index++)
+            if (_supplyHelloLookup[index] == lookup) return _supplyHelloGeneration[index] == generation;
+        return false;
+    }
+
+    private bool PeerListed(ulong lookup)
+    {
+        for (int index = 0; index < Peers.Count; index++) if (Peers[index].Lookup == lookup) return true;
+        return false;
+    }
+
+    // Rebuilds the verified human roster summary only when it actually changes (never per frame). The first
+    // non-empty roster after a run/session reset establishes it; any later membership change, unreadable frame
+    // or role/host change permanently taints whole-run coverage for the rest of that run.
+    private void UpdateSupplyRoster(bool sessionReset)
+    {
+        _supplyStarted = true;
+        int humanCount = 0;
+        bool localFound = false;
+        bool malformed = false;
+        for (int index = 0; index < Peers.Count; index++)
+        {
+            SquadPeer peer = Peers[index];
+            if (!peer.IsHuman) continue;
+            if (peer.Lookup == _local) localFound = true;
+            for (int seen = 0; seen < humanCount && seen < 4; seen++)
+                if (_supplyMemberScratch[seen] == peer.Lookup) malformed = true;
+            if (humanCount < 4) _supplyMemberScratch[humanCount] = peer.Lookup;
+            humanCount++;
+        }
+        if (humanCount > 4) malformed = true;
+        if (Peers.Count == 0 || malformed || humanCount == 0)
+        {
+            if (_supplyRosterKnown)
+            {
+                _supplyEvidence.WithdrawAndClear();
+                _supplyOutCount = 0;
+                _supplyTainted = true;
+                _supplyRosterKnown = false;
+                _supplyComplete = false;
+                _supplyMembers = null;
+                _supplyMemberCount = 0;
+            }
+            else _supplyComplete = false;
+            return;
+        }
+        bool changed = !_supplyRosterKnown || _supplyMemberCount != humanCount;
+        if (!changed)
+        {
+            for (int index = 0; index < humanCount; index++)
+            {
+                ulong lookup = _supplyMemberScratch[index];
+                bool found = false;
+                for (int seen = 0; seen < _supplyMemberCount; seen++)
+                    if (_supplyMembers[seen] == lookup) { found = true; break; }
+                if (!found) { changed = true; break; }
+            }
+        }
+        if (changed)
+        {
+            if (_supplyRosterKnown)
+            {
+                _supplyTainted = true;
+                _supplyEvidence.WithdrawAndClear();
+                _supplyOutCount = 0;
+            }
+            ulong[] members = new ulong[humanCount];
+            for (int index = 0; index < humanCount; index++) members[index] = _supplyMemberScratch[index];
+            _supplyMembers = members;
+            _supplyMemberCount = humanCount;
+            _supplyRosterKnown = true;
+        }
+        bool localListed = _local != 0UL && localFound;
+        if (_supplyLocalPresent && !localListed)
+        {
+            // This machine's own seat/role left the roster: withdraw everything and stay tainted this run.
+            TaintSupplyState();
+            return;
+        }
+        _supplyLocalPresent = localListed;
+        _supplyComplete = !_supplyTainted;
+    }
+
+    // ---------------------------------------------------------------- kind7 receive door
+
+    // Every condition is checked against the real transport sender and the handshake state already earned by
+    // a v8 hello: this door never calls `AcceptsFrom`, `Heard`, `NoteInbound` or any other handshake mutation,
+    // so a supply block can neither establish nor repair a peer's identity, run counter or role. Sender run
+    // and this machine's run are independent counters: `generation`/`SenderRun` must be the run this machine
+    // already heard from that peer, while `RecipientRun` must be this machine's own current run.
+    internal SquadDecision OnSupplyEvidence(ulong sender, uint generation, in SupplyEvidence evidence, float now)
+    {
+        if (sender == 0UL || sender == _local)
+            return Refuse("supply evidence", "a report from nobody, or an echo of this machine's own packet", sender, generation);
+        if (!TryPeer(sender, out SquadPeer peer) || !peer.IsHuman)
+            return Refuse("supply evidence", "the sender is not a human peer in this squad's roster", sender, generation);
+        if (!evidence.IsUsable)
+            return Refuse("supply evidence", "the block names no usable owner, run, revision or flags", sender, generation);
+        if (!TryPeer(evidence.Owner, out _))
+            return Refuse("supply evidence", "the block describes a player outside the current squad roster", sender, generation);
+        if (!HasSupplyHello(sender, generation))
+            return Refuse("supply evidence", "the sender has not passed a v8 hello at this generation, and a supply block may not establish one", sender, generation);
+        if (!Handshake.IsAnswered(sender) || !Handshake.GenerationKnown(sender))
+            return Refuse("supply evidence", "the sender's run has not been answered by this machine", sender, generation);
+        uint heldSenderRun = GenerationOf(sender);
+        if (heldSenderRun == 0U || heldSenderRun != generation || evidence.SenderRun != generation)
+            return Refuse("supply evidence", "the block names run " + evidence.SenderRun + " or envelope run " + generation
+                + " while this machine holds run " + heldSenderRun + " for that peer", sender, generation);
+        if (evidence.RecipientRun != _generation)
+            return Refuse("supply evidence", "the block is addressed to run " + evidence.RecipientRun
+                + " while this machine is in run " + _generation, sender, generation);
+        if (evidence.Flags == SupplyEvidence.FlagSelf)
+        {
+            if (sender != evidence.Owner)
+                return Refuse("supply evidence", "a self report may describe only its sender's own row", sender, generation);
+        }
+        else if (evidence.Flags == SupplyEvidence.FlagHostAggregate)
+        {
+            if (_localIsMaster || sender != _master || !peer.IsMaster)
+                return Refuse("supply evidence", "only the current host's summary is accepted, and the host never feeds its own summary back", sender, generation);
+        }
+        // Flags == FlagMedicalContribution: the sender is the applier; Owner may be any roster member, including
+        // the sender itself (self-use) and a host-simulated bot's seat named by the host's own source.
+        var report = new SupplyEvidenceLedger.Report
+        {
+            Owner = evidence.Owner, Revision = evidence.Revision, Ammo = evidence.Ammo, Tool = evidence.Tool,
+            Medical = evidence.Medical, Known = evidence.Known, Flags = evidence.Flags,
+        };
+        if (!_supplyEvidence.Accept(sender, report))
+            return Refuse("supply evidence", "a report this machine already holds at least as new, a regressed or a contradictory block", sender, generation);
+        _supplyViewLatched = true;
+        if (evidence.Flags == SupplyEvidence.FlagSelf && evidence.Owner == sender)
+            MarkLegacyEstablished(sender);
+        return Accept("supply evidence", "owner=" + evidence.Owner + "; flags=" + evidence.Flags + "; known=" + evidence.Known
+            + "; revision=" + evidence.Revision + "; filed in the supply evidence ledger", sender, generation);
+    }
+
+    // ---------------------------------------------------------------- kind7 outbound + projection
+
+    private readonly ulong[] _supplyTargetScratch = new ulong[4];
+    private readonly uint[] _supplyTargetRunScratch = new uint[4];
+
+    private static uint SupplyClamp(long value)
+        => value <= 0L ? 0U : value >= uint.MaxValue ? uint.MaxValue : (uint)value;
+
+    private static uint SupplyWireCount(long value)
+        => value <= 0L ? 0U : value >= SupplyEvidence.MaxCount ? SupplyEvidence.MaxCount : (uint)value;
+
+    private uint NextSupplyRevision()
+    {
+        uint next = unchecked(++_supplyRevision);
+        if (next == 0U) next = unchecked(++_supplyRevision);
+        return next;
+    }
+
+    private bool SupplyTargetEligible(ulong target, out uint run)
+    {
+        run = 0U;
+        if (target == 0UL || target == _local) return false;
+        if (!TryPeer(target, out SquadPeer peer) || !peer.IsHuman || peer.IsLocal) return false;
+        if (Discovery.EvidenceOf(target) != SquadEvidence.Proven) return false;
+        if (!Handshake.IsAnswered(target) || !Handshake.GenerationKnown(target)) return false;
+        run = GenerationOf(target);
+        return run != 0U;
+    }
+
+    private int CollectSupplyTargets(byte flags, ulong owner)
+    {
+        int count = 0;
+        for (int index = 0; index < Peers.Count && count < 4; index++)
+        {
+            SquadPeer peer = Peers[index];
+            if (!peer.IsHuman || peer.IsLocal) continue;
+            ulong target = peer.Lookup;
+            if (flags == SupplyEvidence.FlagMedicalContribution && target != _master && target != owner) continue;
+            if (!SupplyTargetEligible(target, out uint run)) continue;
+            bool duplicate = false;
+            for (int seen = 0; seen < count; seen++) if (_supplyTargetScratch[seen] == target) { duplicate = true; break; }
+            if (duplicate) continue;
+            _supplyTargetScratch[count] = target;
+            _supplyTargetRunScratch[count] = run;
+            count++;
+        }
+        return count;
+    }
+
+    // Incremental send with a bounded low-frequency resend on the snapshot cadence. A chain is only touched
+    // when at least one eligible answered human target exists; content changes send immediately (next 1 s
+    // boundary), unchanged content is resent at most once per `SupplyResendSeconds`, and a chain that lost all
+    // evidence sends an explicit Known=0 withdrawal so an old confirmation cannot stay sticky.
+    private void EmitSupplyEvidence(byte flags, ulong owner, bool present, byte known, uint ammo, uint tool, uint medical,
+        float now, List<SquadSend> sends)
+    {
+        int index = -1;
+        for (int seen = 0; seen < _supplyOutCount; seen++)
+        {
+            if (_supplyOut[seen].Flags != flags || _supplyOut[seen].Owner != owner) continue;
+            index = seen;
+            break;
+        }
+        SupplyOutbound held = index >= 0 ? _supplyOut[index] : default;
+        byte sendKnown = 0;
+        uint sendAmmo = 0U, sendTool = 0U, sendMedical = 0U;
+        if (present)
+        {
+            sendKnown = known; sendAmmo = ammo; sendTool = tool; sendMedical = medical;
+        }
+        else if (!held.Emitted) return;
+        bool changed = !held.Emitted || held.Known != sendKnown || held.Ammo != sendAmmo
+            || held.Tool != sendTool || held.Medical != sendMedical;
+        if (!changed && now - held.LastSent < SupplyResendSeconds) return;
+        int targets = CollectSupplyTargets(flags, owner);
+        if (targets == 0) return;
+        uint revision = NextSupplyRevision();
+        int emitted = 0;
+        for (int targetIndex = 0; targetIndex < targets; targetIndex++)
+        {
+            var evidence = new SupplyEvidence
+            {
+                Owner = owner, SenderRun = _generation, RecipientRun = _supplyTargetRunScratch[targetIndex],
+                Revision = revision, Ammo = sendAmmo, Tool = sendTool, Medical = sendMedical, Known = sendKnown, Flags = flags,
+            };
+            if (!evidence.IsUsable) continue;
+            sends.Add(SquadSend.OfSupplyEvidence(_supplyTargetScratch[targetIndex], evidence, _generation));
+            emitted++;
+        }
+        if (emitted == 0) return;
+        if (index < 0)
+        {
+            if (_supplyOutCount >= MaxSupplyOutbound) return;
+            index = _supplyOutCount++;
+        }
+        _supplyOut[index] = new SupplyOutbound
+        {
+            Flags = flags, Owner = owner, Known = sendKnown, Ammo = sendAmmo, Tool = sendTool, Medical = sendMedical,
+            Revision = revision, LastSent = now, Emitted = true,
+        };
+    }
+
+    private void AppendSupplyEvidenceSends(IReadOnlyList<CombatPlayer> measured, List<SquadSend> sends, float now)
+    {
+        if (!_supplyConfigured || _local == 0UL) return;
+        if (!_localIsMaster)
+        {
+            CombatPlayer own = Find(measured, _local);
+            if (own != null)
+            {
+                long total = Math.Max(0L, own.Impact.SelfSupplyUses);
+                long ammoUses = Math.Max(0L, own.Impact.SelfAmmoUses);
+                long toolUses = Math.Max(0L, own.Impact.SelfToolUses);
+                long medicalUses = Math.Max(0L, own.Impact.SelfMedicalUses);
+                uint ammo = SupplyWireCount(ammoUses), tool = SupplyWireCount(toolUses), medical = SupplyWireCount(medicalUses);
+                byte legacy = 0;
+                if (own.Impact.SelfSupplyKindsKnown && ammoUses + toolUses + medicalUses == total) legacy |= 3;
+                if (own.Impact.SelfMedicalComplete) legacy |= 4;
+                byte known;
+                if (_supplyLocalMask != null)
+                {
+                    byte mask = _supplyLocalMask(_local);
+                    known = (byte)((mask & 3) | (legacy & 4));
+                }
+                else known = legacy;
+                bool present = known != 0 || ammo != 0U || tool != 0U || medical != 0U;
+                EmitSupplyEvidence(SupplyEvidence.FlagSelf, _local, present, known, ammo, tool, medical, now, sends);
+            }
+        }
+        for (int index = 0; index < Peers.Count; index++) EmitLocalGiver(Peers[index].Lookup, now, sends);
+        if (!PeerListed(_local)) EmitLocalGiver(_local, now, sends);
+        if (_localIsMaster)
+        {
+            for (int index = 0; index < Peers.Count; index++) EmitHostSummaryOwner(Peers[index].Lookup, measured, now, sends);
+            if (!PeerListed(_local)) EmitHostSummaryOwner(_local, measured, now, sends);
+        }
+    }
+
+    private void EmitLocalGiver(ulong owner, float now, List<SquadSend> sends)
+    {
+        if (owner == 0UL) return;
+        if (_localIsMaster && owner == _local) return;   // the host's own self-use is counted locally, once
+        byte mask = _supplyLocalMask != null ? _supplyLocalMask(owner) : (byte)0;
+        long raw = _supplyLocalMedical != null ? _supplyLocalMedical(owner) : 0L;
+        uint count = SupplyWireCount(raw);
+        bool covered = (mask & 4) != 0;
+        bool present = covered || count != 0U;
+        byte known = covered ? (byte)SupplyEvidence.KnownMedical : (byte)0;
+        EmitSupplyEvidence(SupplyEvidence.FlagMedicalContribution, owner, present, known, 0U, 0U, count, now, sends);
+    }
+
+    private void EmitHostSummaryOwner(ulong owner, IReadOnlyList<CombatPlayer> measured, float now, List<SquadSend> sends)
+    {
+        if (owner == 0UL) return;
+        CombatPlayer merged = SupplyMergedRow(Find(measured, owner), owner, out long localMedical);
+        merged.Impact.HostMedicalObservedLowerBound = localMedical;
+        var query = BuildSupplyQuery(merged, owner, _local, true, out _, out _);
+        var resolved = _supplyEvidence.Project(query);
+        bool present = resolved.Known != 0 || resolved.Ammo != 0U || resolved.Tool != 0U || resolved.Medical != 0U;
+        EmitSupplyEvidence(SupplyEvidence.FlagHostAggregate, owner, present, resolved.Known, resolved.Ammo, resolved.Tool,
+            resolved.Medical, now, sends);
+    }
+
+    // Builds the ledger query for one row from the clone on screen plus the capture delegates. The old row
+    // fields are witnesses only: an intact old kind3 split supplies exact non-medical bits, old receipt
+    // and host lower bound are positive medical witnesses, and old kind3 medical zero never claims coverage.
+    private SupplyEvidenceLedger.Query BuildSupplyQuery(CombatPlayer row, ulong owner, ulong self, bool localIsAuthority,
+        out byte mask, out long giverCount)
+    {
+        var query = new SupplyEvidenceLedger.Query
+        {
+            Owner = owner, Local = self, Host = _master == PlaceholderAuthority ? 0UL : _master,
+            IsHost = localIsAuthority, Complete = _supplyComplete, Members = _supplyMembers,
+        };
+        uint ammo = 0U, tool = 0U, medical = 0U;
+        byte localKnown = 0;
+        if (row != null && row.Impact != null)
+        {
+            ImpactCounters impact = row.Impact;
+            long total = Math.Max(0L, impact.SelfSupplyUses);
+            long ammoUses = Math.Max(0L, impact.SelfAmmoUses);
+            long toolUses = Math.Max(0L, impact.SelfToolUses);
+            long medicalUses = Math.Max(0L, impact.SelfMedicalUses);
+            ammo = SupplyClamp(ammoUses);
+            tool = SupplyClamp(toolUses);
+            medical = SupplyClamp(medicalUses);
+            if (impact.SelfSupplyKindsKnown && ammoUses + toolUses + medicalUses == total) localKnown |= 3;
+            if (impact.SelfMedicalComplete) localKnown |= 4;
+            long hostLower = Math.Max(0L, impact.HostMedicalObservedLowerBound);
+            if (hostLower > 0L && SupplyClamp(hostLower) > medical)
+            {
+                medical = SupplyClamp(hostLower);
+                localKnown = (byte)(localKnown & ~4);   // a positive lower bound is never whole-run proof
+            }
+        }
+        mask = _supplyLocalMask != null ? _supplyLocalMask(owner) : (byte)0;
+        if (_supplyLocalMask != null)
+        {
+            byte observed = (byte)(mask & 3);
+            // On this machine's own row the capture mask is authoritative for ammo/tool completeness, including
+            // a withdrawn bit; on a remote row it adds to any legacy split the old protocol already proved.
+            if (owner == self) localKnown = (byte)((localKnown & ~3) | observed);
+            else localKnown |= observed;
+        }
+        // mask bit 4 is this machine as a giver source, never personal medical coverage.
+        giverCount = 0L;
+        if (_supplyLocalMedical != null)
+        {
+            long value = _supplyLocalMedical(owner);
+            if (value > 0L) giverCount = value;
+        }
+        query.LocalAmmo = ammo;
+        query.LocalTool = tool;
+        query.LocalMedical = medical;
+        query.LocalKnown = (byte)(localKnown & SupplyEvidenceLedger.KnownAll);
+        query.LocalGiverMedical = SupplyClamp(giverCount);
+        query.LocalGiverCovered = (mask & 4) != 0;
+        query.HostCanConfirmNoMedical = localIsAuthority && _supplyHostNone != null && _supplyHostNone(owner);
+        return query;
+    }
+
+    private void ApplySupplyEvidenceProjection(CombatPlayer row, ulong self, bool localIsAuthority)
+    {
+        if (row == null || row.Lookup == 0UL) return;
+        var query = BuildSupplyQuery(row, row.Lookup, self, localIsAuthority, out byte mask, out long giverCount);
+        bool newEvidence = _supplyEvidence.ChainCount > 0 || mask != 0 || giverCount > 0L || query.HostCanConfirmNoMedical;
+        if (newEvidence) _supplyViewLatched = true;
+        if (!_supplyViewLatched) return;
+        var resolved = _supplyEvidence.Project(query);
+        row.Impact.SetSupplyView(resolved.Known, resolved.Ammo, resolved.Tool, resolved.Medical, resolved.Withdrawn);
     }
 }
 

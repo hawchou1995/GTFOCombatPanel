@@ -130,18 +130,20 @@ internal static partial class Program
     private static void HawCoreTask2ManifestDeclaresDependency()
     {
         var root = FindHawGamesRoot();
-        using var haw = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "HawCore", "Thunderstore", "manifest.json")));
+        using var haw = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "core", "HawCore", "Thunderstore", "manifest.json")));
         var hawName = haw.RootElement.GetProperty("name").GetString();
         var hawVersion = haw.RootElement.GetProperty("version_number").GetString();
         Check(hawName == "HawCore" && !string.IsNullOrEmpty(hawVersion), "HawCore manifest name/version");
         var hawDeps = haw.RootElement.GetProperty("dependencies").EnumerateArray().Select(e => e.GetString()).ToList();
         Check(hawDeps.Count == 2 && hawDeps.Contains("BepInEx-BepInExPack_GTFO-3.2.4") && hawDeps.Contains("GTFOModding-GTFO_API-0.6.1"), "current HawCore depends only on BepInEx and GTFO API, not ForgeCore");
-        using var panel = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "GTFOCombatPanel", "Thunderstore", "manifest.json")));
+        using var panel = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "panel", "Thunderstore", "manifest.json")));
         var panelDeps = panel.RootElement.GetProperty("dependencies").EnumerateArray().Select(e => e.GetString()).ToList();
         Check(panelDeps.Contains("BepInEx-BepInExPack_GTFO-3.2.4"), "CombatPanel keeps the BepInEx dependency");
-        // CombatPanel 声明的 HawCore 依赖是最低要求，不得被误当成必须与当前版相等：
-        // 严格验证发布下限（1.1.8）与当前可满足（当前 HawCore 满足该下限）。
-        const string lowerBound = "1.1.8";
+        Check(File.ReadAllText(Path.Combine(root, "panel", "Plugin.cs")).Contains("[BepInDependency(HawCoreLink.HawCorePluginGuid, \">=1.3.24\")]"),
+            "CombatPanel declares the >=1.3.24 BepInDependency on HawCore");
+        // CombatPanel 声明的最低 HawCore 依赖：1.19.99 起编译期依赖核心统计类型，1.19.100 起联机补给计数需要
+        // HawCore 1.3.20，1.19.101 起医疗零显示需要 HawCore 1.3.24；发布下限为 1.3.24，且当前候选核心必须满足该下限。
+        const string lowerBound = "1.3.24";
         var dep = panelDeps.FirstOrDefault(d => d.StartsWith("HawChow-HawCore-", StringComparison.Ordinal));
         Check(dep != null, "CombatPanel declares a HawCore dependency");
         var depVersion = dep.Substring("HawChow-HawCore-".Length);
@@ -149,9 +151,8 @@ internal static partial class Program
             "CombatPanel HawCore dependency " + depVersion + " must be at least the release lower bound " + lowerBound);
         Check(SemanticGte(hawVersion, depVersion),
             "current HawCore " + hawVersion + " must satisfy the declared dependency " + depVersion);
-        // 对照：错误团队、过低、过高均必须判失败。
-        Check(!IsHawCoreDepSatisfied("WrongTeam-HawCore-1.1.8", hawVersion, lowerBound), "a dependency from the wrong team must be rejected");
-        Check(!IsHawCoreDepSatisfied("HawChow-HawCore-1.1.7", hawVersion, lowerBound), "a dependency below the release lower bound must be rejected");
+        Check(!IsHawCoreDepSatisfied("WrongTeam-HawCore-1.3.17", hawVersion, lowerBound), "a dependency from the wrong team must be rejected");
+        Check(!IsHawCoreDepSatisfied("HawChow-HawCore-1.3.19", hawVersion, lowerBound), "a dependency below the release lower bound must be rejected");
         Check(!IsHawCoreDepSatisfied("HawChow-HawCore-2.0.0", hawVersion, lowerBound), "a dependency above the current version must be rejected");
     }
 
@@ -181,10 +182,11 @@ internal static partial class Program
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
         for (var depth = 0; depth < 10 && directory != null; depth++, directory = directory.Parent)
         {
-            if (Directory.Exists(Path.Combine(directory.FullName, "HawCore")) && Directory.Exists(Path.Combine(directory.FullName, "GTFOCombatPanel")))
+            if (File.Exists(Path.Combine(directory.FullName, "core", "HawCore", "Thunderstore", "manifest.json"))
+                && File.Exists(Path.Combine(directory.FullName, "panel", "Thunderstore", "manifest.json")))
                 return directory.FullName;
         }
-        throw new Exception("Games project root not found from " + AppContext.BaseDirectory);
+        throw new Exception("Candidate root with core/HawCore and panel/Thunderstore manifests not found from " + AppContext.BaseDirectory);
     }
 
     private sealed class HawTask2FakeCore : IHawCoreLink

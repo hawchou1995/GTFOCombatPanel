@@ -107,8 +107,26 @@ public static class ResultsLog
         text.Append("        \"selfMedicalKnown\": ").Append(counters.SelfMedicalKnown ? "true" : "false").Append(",\n");
         text.Append("        \"selfMedicalComplete\": ").Append(counters.SelfMedicalComplete ? "true" : "false").Append(",\n");
         text.Append("        \"hostMedicalObservedLowerBound\": ").Append(Count(counters.HostMedicalObservedLowerBound)).Append(",\n");
+        AppendSupplyView(text, counters);
         text.Append("        \"healthLost\": ").Append(Decimal(counters.HealthLost)).Append("\n");
         text.Append("      },\n");
+    }
+    // Supply view 2.0: only a row that really carries a projection writes this block, so an old reader never
+    // sees a zero for a kind that was unknown. Existing keys above keep their released meanings untouched.
+    private static void AppendSupplyView(StringBuilder text, ImpactCounters counters)
+    {
+        if (!counters.HasSupplyView) return;
+        byte mask = (byte)(counters.SupplyKnownMask & 7);
+        text.Append("        \"supplyView\": {\n");
+        text.Append("          \"hasEvidence\": true,\n");
+        text.Append("          \"ammo\": ").Append(Count(counters.ViewAmmoUses)).Append(",\n");
+        text.Append("          \"tool\": ").Append(Count(counters.ViewToolUses)).Append(",\n");
+        text.Append("          \"medical\": ").Append(Count(counters.ViewMedicalUses)).Append(",\n");
+        text.Append("          \"ammoKnown\": ").Append((mask & 1) != 0 ? "true" : "false").Append(",\n");
+        text.Append("          \"toolKnown\": ").Append((mask & 2) != 0 ? "true" : "false").Append(",\n");
+        text.Append("          \"medicalKnown\": ").Append((mask & 4) != 0 ? "true" : "false").Append(",\n");
+        text.Append("          \"knownMask\": ").Append(((int)mask).ToString(CultureInfo.InvariantCulture)).Append("\n");
+        text.Append("        },\n");
     }
     // 1.19.64: one entry per measured row of a gear slot that held more than one weapon. The board draws a single row
     // per slot, so the others are written here with the figures they measured - `shown` marks the entry the slot's

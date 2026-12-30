@@ -16,8 +16,14 @@ public struct ResourcePackReading
     public uint ItemId;
     // `PlayerAmmoStorage.ResourcePackAmmo.BulletsInPack`: the charges that are really left in the item now.
     public int Uses;
-    // `Gear.ResourcePackFirstPerson.m_packType` of the item, as the interop enum's own number.
+    // `Gear.ResourcePackFirstPerson.m_packType` (or, when the synced instance has no such component, the
+    // same kind read from the loaded prefabs of the same item id through `ResourcePackKindResolver`), as
+    // the interop enum's own number. Never an item name or a hard-coded id.
     public int PackType;
+    // The slot no longer holds an item instance (the last charge cleared it), while `Uses` is still the
+    // player's readable resource-pack charge count. Only a 1 -> 0 drop on an identified health pack opens
+    // a charge; every other cleared sample is a break.
+    public bool SlotCleared;
 }
 
 // What one reading proved. Nothing here is a pack; `SpentHealthPack` is the only value that is a consumption
@@ -44,10 +50,10 @@ public enum PackReadingEvent
 // Health = 0, AmmoWeapon = 1, AmmoTool = 2, CommoditySmall = 3, ..., Disinfection = 9. They are named here so the
 // ledger can be exercised without Unity; nothing else in the plugin depends on the numeric order.
 //
-// There is no second, authoritative reader of a *remote* pack's kind in this project to reuse - the only place the
-// kind is read is `SupplyTracker.TryReadResourcePack`, which hands these numbers here. A pack item whose
-// `TryCast<ResourcePackFirstPerson>()` fails (another mod replaced the item, or a future native type) is reported
-// as `Known = false` and is therefore a break, never a guessed kind and never an id-mapped guess.
+// When the synced instance is not `ResourcePackFirstPerson` (a third-person/pickup copy or another mod's
+// object), `SupplyTracker` reads the same item id's loaded prefabs through `ItemSpawnManager` and hands the
+// `m_packType` of every `ResourcePackPickup`/`ResourcePackFirstPerson` component it finds here through
+// `ResourcePackKindResolver`. One distinct kind is evidence; none or two conflicting kinds are not.
 public static class ResourcePackType
 {
     public const int Health = 0;
@@ -56,6 +62,36 @@ public static class ResourcePackType
     public const int Disinfection = 9;
 
     public static bool IsHealthPack(int packType) => packType == Health;
+}
+
+// 1.19.99: the kind of a pack item whose synchronized instance does not cast to `ResourcePackFirstPerson`.
+// The game's loaded prefabs of the same item id are asked for their native pack components; one distinct
+// kind is evidence, zero or two conflicting kinds are not. No item name, path or id table is consulted.
+public static class ResourcePackKindResolver
+{
+    public const int Unknown = -1;
+
+    public static bool TryResolve(bool hasDirectKind, int directKind, IReadOnlyList<int> prefabKinds, out int packType)
+    {
+        packType = Unknown;
+        if (hasDirectKind)
+        {
+            packType = directKind;
+            return true;
+        }
+        if (prefabKinds == null) return false;
+        int found = Unknown;
+        for (int index = 0; index < prefabKinds.Count; index++)
+        {
+            int kind = prefabKinds[index];
+            if (kind < 0) continue;
+            if (found == Unknown) { found = kind; continue; }
+            if (found != kind) { packType = Unknown; return false; }
+        }
+        if (found == Unknown) return false;
+        packType = found;
+        return true;
+    }
 }
 
 // 1.19.73: the resource pack that was opened on ANOTHER machine.
@@ -183,6 +219,11 @@ public sealed class MedicalPackEvidence
         public Window Open;
         // Heals seen from this player with no charge to pay them yet, oldest first.
         public readonly List<Heal> Waiting = new List<Heal>();
+        // The last charge is waiting for its cleared-slot 0: the slot is empty while the readable count still says
+        // one (the inventory clear can arrive before the storage sync). The wait starts at `ClearedAt` and is bounded
+        // by `PairSeconds`; a repeated empty-slot message does not renew it.
+        public bool ClearedWaiting;
+        public double ClearedAt;
     }
     // The write into a row: the same object the native bracket pays through, so one pack on a row looks the same
     // whichever machine opened it. Negative serials are this path's own key space - the bracket's `PackBracket.Id`
@@ -241,6 +282,48 @@ public sealed class MedicalPackEvidence
             Break(row);
             return PackReadingEvent.Unreadable;
         }
+        if (!reading.SlotCleared && row.ClearedWaiting) row.ClearedWaiting = false;
+        if (reading.SlotCleared)
+        {
+            // 1.19.99: the last charge of a pack clears its slot. Only a known health pack that had exactly one
+            // charge left and whose readable storage count is now zero is that last charge; a cleared slot with no
+            // baseline, another kind, another count or an unchanged count proves nothing and breaks the pairing.
+            if (!row.Seen || reading.Uses > row.Uses) { Break(row); return PackReadingEvent.Unreadable; }
+            if (reading.Uses == row.Uses)
+            {
+                // A cleared slot whose readable count did not move proves no new consumption. A health pack whose
+                // last charge is still pending (1 -> 0 with the inventory clear arriving before the storage sync)
+                // keeps its baseline so that zero can still be read as this pack's last charge, but only inside the
+                // existing PairSeconds wait opened at the first empty-slot reading; a repeated empty-slot message
+                // does not renew it. A zero already counted stays counted; every other cleared sample breaks.
+                if (row.Uses == 0) return PackReadingEvent.Unchanged;
+                if (row.Uses == 1 && ResourcePackType.IsHealthPack(row.PackType))
+                {
+                    if (!row.ClearedWaiting) { row.ClearedWaiting = true; row.ClearedAt = now; }
+                    row.LastSeen = now;
+                    return PackReadingEvent.Unchanged;
+                }
+                Break(row);
+                return PackReadingEvent.Unreadable;
+            }
+            if (reading.Uses != 0 || row.Uses != 1)
+            {
+                bool tooMany = row.Uses - reading.Uses > MaxChargesPerReading;
+                Break(row);
+                return tooMany ? PackReadingEvent.Ambiguous : PackReadingEvent.Unreadable;
+            }
+            row.ClearedWaiting = false;
+            row.Uses = 0;
+            row.LastSeen = now;
+            if (!ResourcePackType.IsHealthPack(row.PackType))
+            {
+                Break(row);
+                return PackReadingEvent.SpentOtherPack;
+            }
+            Charges += 1;
+            OpenCharge(row, now);
+            return PackReadingEvent.SpentHealthPack;
+        }
         if (!row.Seen)
         {
             // 1.19.73 fix (closure review): the first reading of an item is a baseline and nothing else - and it is
@@ -291,15 +374,19 @@ public sealed class MedicalPackEvidence
             return PackReadingEvent.SpentOtherPack;
         }
         Charges += spent;
-        // One charge is one application: a later charge by the same player closes this set first, so two adjacent
-        // packs never share a callback.
+        OpenCharge(row, now);
+        return PackReadingEvent.SpentHealthPack;
+    }
+
+    // One charge is one application: a later charge by the same player closes this set first, so two adjacent
+    // packs never share a callback. The heals that arrived before this charge was observed belong to it.
+    private void OpenCharge(Giver row, double now)
+    {
         if (row.Open != null) Decide(row, row.Open);
         var window = new Window { OpenedAt = now, Generation = row.Generation };
-        // The heals that arrived before this charge was observed belong to it.
         for (int index = 0; index < row.Waiting.Count; index++) window.Add(row.Waiting[index].Receiver);
         row.Waiting.Clear();
         row.Open = window;
-        return PackReadingEvent.SpentHealthPack;
     }
 
     // One giver-sourced heal that this machine did not bracket. Returns whether the evidence path owns the heal - it
@@ -415,6 +502,7 @@ public sealed class MedicalPackEvidence
         Unmatched += row.Waiting.Count;
         row.Waiting.Clear();
         row.Seen = false;
+        row.ClearedWaiting = false;
     }
 
     // 1.19.73 fix (closure review): the first reading of an item inherits nothing. A heal that was still waiting when
@@ -435,10 +523,12 @@ public sealed class MedicalPackEvidence
         row.PackType = reading.PackType;
         row.Uses = reading.Uses;
         row.LastSeen = now;
+        row.ClearedWaiting = false;
     }
 
     private void Mature(Giver row, double now)
     {
+        if (row.ClearedWaiting && !(now - row.ClearedAt <= PairSeconds)) Break(row);
         if (row.Open != null && !(now - row.Open.OpenedAt <= PairSeconds)) Decide(row, row.Open);
         for (int index = row.Waiting.Count - 1; index >= 0; index--)
             if (!(now - row.Waiting[index].At <= PairSeconds))

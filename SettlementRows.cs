@@ -67,7 +67,9 @@ internal sealed class SettlementRows
         // total, so one side's block is taken whole and the other is left alone. The larger total wins, because a split can
         // only describe packs it counted; when the side holding that pair has no split to go with it, the block is marked
         // unknown again rather than keeping kinds that describe fewer packs than the row prints.
-        if (b.SelfSupplyKindsKnown && (b.SelfSupplyUses > a.SelfSupplyUses
+        // An all-zero pair carries only a coverage proof, never an observed split: the live source decides
+        // confirmation or withdrawal there instead of letting a previous snapshot resurrect the zeros.
+        if ((a.SelfSupplyUses != 0 || b.SelfSupplyUses != 0) && b.SelfSupplyKindsKnown && (b.SelfSupplyUses > a.SelfSupplyUses
             || !a.SelfSupplyKindsKnown && b.SelfSupplyUses == a.SelfSupplyUses))
         {
             a.SelfSupplyUses = b.SelfSupplyUses; a.SelfAmmoUses = b.SelfAmmoUses;
@@ -124,6 +126,35 @@ internal sealed class SettlementRows
         // which is what keeps a late, smaller snapshot from shrinking a figure this run already reported.
         if (b.GlueShots > 0 && b.GlueShots > a.GlueShots)
         { a.GlueShots = b.GlueShots; a.GlueHits = b.GlueHits; a.GluedEnemies = b.GluedEnemies; }
+        RetainSupplyView(a, b);
+    }
+
+    // Supply view 2.0: the live projection is authoritative for which kinds have full-run evidence, so a
+    // fresh withdrawal (a cleared mask bit) is never overruled by an older confirmed zero. A trusted
+    // positive already settled this run is kept over a later zero; if that kept high-water exceeds the
+    // live complete count its known bit is cleared so it cannot claim that lower count's completeness.
+    private static void RetainSupplyView(ImpactCounters a, ImpactCounters b)
+    {
+        if (!a.HasSupplyView)
+        {
+            if (!b.HasSupplyView) return;
+            // A row that fell back to legacy-only data owns its evidence: old zero proofs are dropped and
+            // old positives are retained beside the live legacy positives, never used to cover them.
+            byte mask = 0;
+            if (a.SelfSupplyKindsKnown && a.SelfAmmoUses + a.SelfToolUses + a.SelfMedicalUses == a.SelfSupplyUses) mask |= 3;
+            if (a.SelfMedicalComplete) mask |= 4;
+            a.SetSupplyView(mask, Math.Max(b.ViewAmmoUses, a.SelfAmmoUses),
+                Math.Max(b.ViewToolUses, a.SelfToolUses),
+                Math.Max(b.ViewMedicalUses, Math.Max(a.SelfMedicalUses, a.HostMedicalObservedLowerBound)),
+                b.SupplyWithdrawnMask);
+            return;
+        }
+        if (!b.HasSupplyView) return;
+        // A withdrawal or invalidated confirmation carried by either snapshot stays latched for display.
+        a.SupplyWithdrawnMask |= b.SupplyWithdrawnMask;
+        if (b.ViewAmmoUses > a.ViewAmmoUses) { a.ViewAmmoUses = b.ViewAmmoUses; a.SupplyWithdrawnMask |= (byte)(a.SupplyKnownMask & 1); a.SupplyKnownMask &= 6; }
+        if (b.ViewToolUses > a.ViewToolUses) { a.ViewToolUses = b.ViewToolUses; a.SupplyWithdrawnMask |= (byte)(a.SupplyKnownMask & 2); a.SupplyKnownMask &= 5; }
+        if (b.ViewMedicalUses > a.ViewMedicalUses) { a.ViewMedicalUses = b.ViewMedicalUses; a.SupplyWithdrawnMask |= (byte)(a.SupplyKnownMask & 4); a.SupplyKnownMask &= 3; }
     }
 
     private static bool Keep(double old, bool oldObserved, bool oldEstimated, double value, bool observed, bool estimated)
